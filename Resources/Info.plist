@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleName</key><string>mimo</string>
+  <key>CFBundleDisplayName</key><string>mimo</string>
+  <key>CFBundleIdentifier</key><string>io.github.kmckiy.mimo</string>
+  <key>CFBundleExecutable</key><string>mimo</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleIconFile</key><string>mimo.icns</string>
+  <key>CFBundleDevelopmentRegion</key><string>ru</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>LSUIElement</key><true/>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>mimo распознаёт вашу речь на этом Mac во время диктовки. Запись не отправляется в сеть.</string>
+  <key>NSHumanReadableCopyright</key><string>© 2026 mimo contributors</string>
+</dict></plist>
