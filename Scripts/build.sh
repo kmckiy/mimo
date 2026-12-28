@@ -6,7 +6,7 @@ out="$root/.build"
 stage=$(mktemp -d "$out-stage.XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 [[ "$(uname -m)" == arm64 ]] || { echo 'Apple silicon required.' >&2; exit 1; }
-mkdir -p "$out"/{modules,helpers,models}
+mkdir -p "$out"/{modules/release,helpers,models}
 if [[ "${1:-}" != --offline ]]; then
     for engine in TinyASR Parakeet Whisper; do
         bash "Engines/$engine/build.sh" "$out/helpers"
@@ -18,10 +18,15 @@ app="$stage/mimo.app"
 contents="$app/Contents"
 res="$contents/Resources"
 mkdir -p "$contents"/{MacOS,Helpers} "$res"/{Models,Licenses}
-flags=(-swift-version 5 -target arm64-apple-macosx14.0 -module-cache-path "$out/modules" -O)
-swiftc "${flags[@]}" Sources/*.swift -o "$contents/MacOS/mimo"
-swiftc "${flags[@]}" Sources/Brand.swift Scripts/Icon.swift -o "$out/Render"
-"$out/Render" "$stage/mimo.iconset"
+target=arm64-apple-macosx14.0
+export CLANG_MODULE_CACHE_PATH="$out/modules/release"
+flags=(-swift-version 5 -target "$target" -module-cache-path "$CLANG_MODULE_CACHE_PATH" -O)
+# Keep the native object and the icon generator local to this invocation.
+clang -std=c11 -O2 -target "$target" -c Sources/HALCore.c -o "$stage/HALCore.o"
+swiftc "${flags[@]}" -import-objc-header Sources/HALCore.h Sources/*.swift "$stage/HALCore.o" \
+    -framework AudioToolbox -framework CoreAudio -o "$contents/MacOS/mimo"
+swiftc "${flags[@]}" Sources/Brand.swift Scripts/Icon.swift -o "$stage/Render"
+"$stage/Render" "$stage/mimo.iconset"
 iconutil --convert icns "$stage/mimo.iconset" -o "$res/mimo.icns"
 cp Resources/Info.plist "$contents/Info.plist"
 plutil -lint "$contents/Info.plist"

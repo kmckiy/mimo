@@ -59,15 +59,26 @@ enum TextRulesChecks {
         for model in SpeechModel.allCases {
             for (file,expected) in fixtures {
                 let audio = try AVAudioFile(forReading: directory.appendingPathComponent(file+".aiff"))
-                let buf = AVAudioPCMBuffer(pcmFormat:audio.processingFormat,frameCapacity:1024)!
-                let captured = try CaptureBuffer(audio.processingFormat)
-                while audio.framePosition < audio.length {
-                    try audio.read(into:buf,frameCount:AVAudioFrameCount(min(1024,audio.length-audio.framePosition)))
-                    if buf.frameLength == 0 { break }
-                    captured.append(buf)
+                let samples: [Float]
+                if audio.processingFormat.sampleRate == 48_000 && audio.processingFormat.channelCount == 1 {
+                    // Same conversion boundary as a stopped production AUHAL capture.
+                    let buf = AVAudioPCMBuffer(pcmFormat:audio.processingFormat,frameCapacity:AVAudioFrameCount(audio.length))!
+                    try audio.read(into:buf)
+                    let native = Array(UnsafeBufferPointer(start:buf.floatChannelData![0],count:Int(buf.frameLength)))
+                    samples = try CapturedAudio.native48(native).modelSamples()
+                    check(samples.count == (native.count + 2) / 3,"48 kHz fixture including both edges")
+                } else {
+                    let buf = AVAudioPCMBuffer(pcmFormat:audio.processingFormat,frameCapacity:1024)!
+                    let captured = try CaptureBuffer(audio.processingFormat)
+                    while audio.framePosition < audio.length {
+                        try audio.read(into:buf,frameCount:AVAudioFrameCount(min(1024,audio.length-audio.framePosition)))
+                        if buf.frameLength == 0 { break }
+                        captured.append(buf)
+                    }
+                    samples = captured.finish()
                 }
                 let language = model == .tiny ? (file == "question-en" ? "en" : "ru") : "auto"
-                let result = try Recognition(contents:root).run(samples:captured.finish(),model:model,language:language,textRules:rules)
+                let result = try Recognition(contents:root).run(samples:samples,model:model,language:language,textRules:rules)
                 print("SYNTHETIC",model.name,file,result)
                 check(expected.allSatisfy{result.contains($0)} && (file != "indirect" || !result.contains("?")),model.name+" "+file)
             }

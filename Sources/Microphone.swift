@@ -32,12 +32,17 @@ enum MicRoute: Equatable, Sendable {
     }
 
     struct Device {
+        let id: AudioDeviceID
         let uid: String
         let name: String
         let builtIn: Bool
         let isDefault: Bool
         let bluetooth: Bool
         var route: MicRoute { builtIn ? .builtIn : .device(uid) }
+    }
+
+    static var systemInputID: AudioDeviceID {
+        number(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultInputDevice)
     }
 
     static func internalUID() -> String? { inputs().first(where:{ $0.builtIn })?.uid }
@@ -58,7 +63,7 @@ enum MicRoute: Equatable, Sendable {
     /// The UID stays on this Mac and is never written to diagnostic logs.
     static func inputs() -> [Device] {
         let system = AudioObjectID(kAudioObjectSystemObject)
-        let defaultInput = number(system,kAudioHardwarePropertyDefaultInputDevice)
+        let defaultInput = systemInputID
         var devices = AudioObjectPropertyAddress(mSelector:kAudioHardwarePropertyDevices,
                                                  mScope:kAudioObjectPropertyScopeGlobal,mElement:0)
         var bytes: UInt32 = 0
@@ -78,7 +83,7 @@ enum MicRoute: Equatable, Sendable {
                   let uid = string(id,kAudioDevicePropertyDeviceUID), !uid.isEmpty,
                   let name = string(id,kAudioObjectPropertyName), !name.isEmpty else { continue }
             let t = number(id,kAudioDevicePropertyTransportType)
-            items.append(Device(uid:uid,name:name,builtIn:t == kAudioDeviceTransportTypeBuiltIn,
+            items.append(Device(id:id,uid:uid,name:name,builtIn:t == kAudioDeviceTransportTypeBuiltIn,
                                 isDefault:id == defaultInput,
                                 bluetooth:t == kAudioDeviceTransportTypeBluetooth || t == kAudioDeviceTransportTypeBluetoothLE))
         }
@@ -102,13 +107,22 @@ final class TakeBuffer: @unchecked Sendable {
     private var peak: Float = 0
     private var failure = false
     private var first: Double?
+    private var meter: (() -> (count:Int,level:Float,error:Bool))?
+    func attachMeter(_ read:@escaping () -> (count:Int,level:Float,error:Bool)) {
+        lock.lock(); defer {lock.unlock()}
+        if accepting { meter = read }
+    }
     let pressed: Double
     init(pressed:Double) { self.pressed = pressed; data.reserveCapacity(PCM.rate*8) }
     var isOpen:Bool { lock.lock(); defer { lock.unlock() }; return accepting }
     func fail() { lock.lock(); failure = true; lock.unlock() }
     func snapshot() -> (count:Int,level:Float,error:Bool) {
-        lock.lock(); defer { lock.unlock() }
-        return (data.count,peak,failure)
+        lock.lock()
+        let currentMeter = meter
+        let fallback = (data.count,peak,failure)
+        lock.unlock()
+        if fallback.2 { return fallback }
+        return currentMeter?() ?? fallback
     }
     func append(_ samples: UnsafeBufferPointer<Float>) -> Bool {
         lock.lock(); defer { lock.unlock() }
@@ -123,7 +137,7 @@ final class TakeBuffer: @unchecked Sendable {
     }
     func close() -> ([Float], Int?) {
         lock.lock(); defer { lock.unlock() }
-        accepting = false
+        accepting = false; meter = nil
         let result = data
         data = []; peak = 0
         return (result,first.map { millis($0-pressed) })
@@ -231,18 +245,114 @@ private final class HardwareQueue {
     deinit { invalidate() }
 }
 
+/// One complete take. Never downsample inside the realtime callback, on the
+/// main thread or on the serial queue used to stop/start the next recording.
+enum CapturedAudio: Sendable {
+    case native48([Float])
+    case model16([Float])
+    var isEmpty: Bool {
+        switch self { case .native48(let a), .model16(let a): return a.isEmpty }
+    }
+    func modelSamples() throws -> [Float] {
+        switch self {
+        case .native48(let samples): return try Downsample.to16k(samples)
+        case .model16(let samples): return samples
+        }
+    }
+}
+
+protocol CaptureDriver: AnyObject {
+    var route: MicRoute { get }
+    var selectedID: AudioDeviceID { get }
+    var name: String { get }
+    var isRunning: Bool { get }
+    func begin(_ take: TakeBuffer) throws
+    func end() -> Bool
+    func collect(cutoff: Double, keep: Bool, fallback: [Float], pressed:Double, first:Int?) -> CapturedAudio
+    func refill() throws
+    func invalidate()
+}
+
+private final class NativeInput: CaptureDriver {
+    let route: MicRoute
+    let selectedID: AudioDeviceID
+    let name = "auhal48"
+    private let input: HALInput
+    var isRunning: Bool { input.isRunning }
+
+    init(_ route: MicRoute, id: AudioDeviceID) throws {
+        self.route = route; selectedID = id
+        input = try HALInput(device:id)
+    }
+
+    func begin(_ take:TakeBuffer) throws {
+        guard take.isOpen else { return }
+        try input.start()
+        take.attachMeter { [input] in input.snapshot() }
+    }
+    func end() -> Bool {
+        input.stop()
+        return !input.snapshot().error && !input.isRunning
+    }
+    func collect(cutoff:Double,keep:Bool,fallback:[Float],pressed:Double,first:Int?) -> CapturedAudio {
+        guard keep else { input.discard(); return .native48([]) }
+        let native = input.take(until:cutoff)
+        let firstBuffer = native.firstCallback.map { millis($0-pressed) } ?? -1
+        let firstSample = native.firstSample.map { millis($0-pressed) } ?? -1
+        micLog.notice("auhal firstBufferMs=\(firstBuffer,privacy:.public) firstSampleMs=\(firstSample,privacy:.public) frames=\(native.frames,privacy:.public) drops=\(native.drops,privacy:.public)")
+        return .native48(native.samples)
+    }
+    func refill() throws {}
+    func invalidate() { input.invalidate() }
+}
+
+extension HardwareQueue: CaptureDriver {
+    var name:String { "queue16" }
+    var selectedID: AudioDeviceID { kAudioObjectUnknown } // The system queue follows the default.
+    func collect(cutoff:Double,keep:Bool,fallback:[Float],pressed:Double,first:Int?) -> CapturedAudio {
+        micLog.notice("queue firstBufferMs=\(first ?? -1,privacy:.public)")
+        return .model16(keep ? fallback : [])
+    }
+}
+
 final class Microphone: @unchecked Sendable {
+    typealias Factory = (MicRoute, Bool) throws -> CaptureDriver
+    typealias Completion = (Result<CapturedAudio,MimoError>) -> Void
     private let control = DispatchQueue(label:"io.github.kmckiy.mimo.audio",qos:.userInteractive)
-    private var hardware: HardwareQueue?     // control queue only
-    private var current: TakeBuffer?         // main thread only
+    private let make: Factory
+    private var hardware: CaptureDriver?   // control queue only
+    private var current: TakeBuffer?       // main thread only
     var state:(count:Int,level:Float,error:Bool) { current?.snapshot() ?? (0,0,false) }
     var running:Bool { current != nil }
-    private func setRoute(_ route:MicRoute) throws {
-        if hardware?.route == route { return }
-        hardware?.invalidate(); hardware = nil
-        hardware = try HardwareQueue(route)
-        let idle = hardware?.isRunning == false
-        micLog.notice("input prepared route=\(route.logName,privacy:.public) idle=\(idle,privacy:.public)")
+
+    init(factory: Factory? = nil) {
+        make = factory ?? { route, fallback in
+            if !fallback {
+                let match = MicRoute.inputs().first { route == .system ? $0.isDefault : $0.route == route }
+                guard let device = match else { throw MimoError.changedInput }
+                // AUHAL checks the actual sample rate. Do not change any shared
+                // device property, including the system input or its buffer size.
+                do { return try NativeInput(route,id:device.id) }
+                catch { micLog.notice("AUHAL unavailable for this format, preparing Audio Queue") }
+            }
+            return try HardwareQueue(route)
+        }
+    }
+
+    private func invalidateDriver() {
+        hardware?.invalidate()
+        hardware = nil
+    }
+    private func setRoute(_ route:MicRoute, fallback:Bool = false) throws {
+        if let h = hardware, !fallback, h.route == route {
+            if route != .system || h.selectedID == kAudioObjectUnknown || h.selectedID == MicRoute.systemInputID {
+                return
+            }
+        }
+        invalidateDriver()
+        let h = try make(route,fallback)
+        hardware = h
+        micLog.notice("input prepared route=\(route.logName,privacy:.public) backend=\(h.name,privacy:.public) idle=\(!h.isRunning,privacy:.public)")
     }
     func prepare(_ route:MicRoute) {
         guard current == nil, AVCaptureDevice.authorizationStatus(for:.audio) == .authorized else { return }
@@ -256,47 +366,61 @@ final class Microphone: @unchecked Sendable {
         let take = TakeBuffer(pressed:pressed)
         current = take
         control.async { [self] in
-            guard take.isOpen else { return }
-            for _ in 0..<2 {
+            for fallback in [false,true] {
+                guard take.isOpen else { return }
                 do {
-                    try setRoute(route)
-                    guard take.isOpen else { return }
+                    try setRoute(route,fallback:fallback)
+                    guard take.isOpen, let h = hardware else { return }
                     let delay = millis(uptime()-pressed)
-                    try hardware?.begin(take)
+                    try h.begin(take)
                     let started = millis(uptime()-pressed)
-                    micLog.notice("start dispatchMs=\(delay,privacy:.public) startedMs=\(started,privacy:.public)")
+                    micLog.notice("start backend=\(h.name,privacy:.public) dispatchMs=\(delay,privacy:.public) startedMs=\(started,privacy:.public)")
                     return
                 } catch {
-                    hardware?.invalidate(); hardware = nil
+                    invalidateDriver()
                     if !take.isOpen { return }
                 }
             }
             take.fail()
         }
     }
-    @discardableResult
-    func stop(at released:Double? = nil) -> [Float] {
-        guard let take = current else { return [] }
+    /// Close immediately, then stop the hardware on its queue. A time-stamped
+    /// trim also rejects frames queued after the physical key-up.
+    func stop(at released:Double? = nil, completion:Completion? = nil) {
+        guard let take = current else { completion?(.failure(.cancelled)); return }
         current = nil
         let stopTime = released ?? uptime()
+        let hostNow = Double(AudioConvertHostTimeToNanos(AudioGetCurrentHostTime())) / 1e9
+        let uptimeNow = uptime()
+        let deadline = hostNow - max(0, uptimeNow - stopTime)
+        let pressedHost = hostNow - (uptimeNow - take.pressed)
         let (samples,first) = take.close()
         let cutoff = millis(uptime()-stopTime)
         control.async { [self] in
-            let closed = hardware?.end() ?? true
+            guard let h = hardware else {
+                completion?(take.snapshot().error ? .failure(.changedInput) : .success(.model16([])))
+                return
+            }
+            let closed = h.end()
             let stopped = millis(uptime()-stopTime)
-            let running = hardware?.isRunning == true
-            micLog.notice("stop running=\(running,privacy:.public) firstBufferMs=\(first ?? -1,privacy:.public) gateMs=\(cutoff,privacy:.public) stoppedMs=\(stopped,privacy:.public)")
-            if !closed || running { hardware?.invalidate(); hardware = nil }
-            do { try hardware?.refill() } catch { hardware?.invalidate(); hardware = nil }
+            let running = h.isRunning
+            let failed = !closed || running || take.snapshot().error
+            micLog.notice("stop backend=\(h.name,privacy:.public) running=\(running,privacy:.public) gateMs=\(cutoff,privacy:.public) stoppedMs=\(stopped,privacy:.public)")
+            let audio = h.collect(cutoff:deadline,keep:completion != nil && !failed,
+                                  fallback:samples,pressed:pressedHost,first:first)
+            if failed { invalidateDriver() }
+            else {
+                do { try h.refill() } catch { invalidateDriver() }
+            }
+            completion?(failed ? .failure(.changedInput) : .success(audio))
         }
-        return samples
     }
     func invalidate() {
         stop()
-        control.async { [self] in hardware?.invalidate(); hardware = nil }
+        control.async { [self] in invalidateDriver() }
     }
     func shutdown() {
         stop()
-        control.sync { hardware?.invalidate(); hardware = nil }
+        control.sync { invalidateDriver() }
     }
 }

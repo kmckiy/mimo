@@ -273,37 +273,31 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
     func finish(trigger:Double? = nil) {
         guard phase == .recording else { return }
-        let inputError = mic.state.error
-        let audio = mic.stop(at:trigger)
-        if trigger == nil { shortcuts.reset() }
-        if audio.isEmpty || inputError {
-            target = nil; currentTake = nil
-            if !phrases.isEmpty {
-                phase = .recognizing; tick(); flush()
-            } else {
-                pulse?.invalidate(); shortcuts.enableCancel(false); phase = .idle
-                if inputError {
-                    mic.invalidate()
-                    report("Выберите микрофон в меню",symbol:"mic.slash",label:"Микрофон")
-                } else { idle() }
-            }
-            return
-        }
-        phase = .recognizing; started = ProcessInfo.processInfo.systemUptime
-        tick()
         let phrase = Phrase(id:currentTake ?? UUID(),target:target)
         phrases.append(phrase)
         target = nil; currentTake = nil
         let selected = model, code = language, rules = textRules.transform
-        recognitionQueue.async { [weak self,weak phrase] in
-            guard let phrase else { return }
-            let result = Result { try phrase.request.run(samples:audio,model:selected,language:code,textRules:rules) }
-            DispatchQueue.main.async { [weak self,weak phrase] in
-                guard let self, let phrase, self.phrases.contains(where: { $0 === phrase }) else { return }
-                phrase.result = result
-                self.flush()
+        // stop() closes the take now. Its callback only runs after the device
+        // has stopped. A later key-down does not wait for conversion or ASR.
+        mic.stop(at:trigger) { [weak self,weak phrase] captured in
+            self?.recognitionQueue.async { [weak self,weak phrase] in
+                guard let phrase else { return }
+                let result = Result<String,Error> {
+                    let recording = try captured.get()
+                    guard !recording.isEmpty else { throw MimoError.cancelled }
+                    let samples = try recording.modelSamples()
+                    return try phrase.request.run(samples:samples,model:selected,language:code,textRules:rules)
+                }
+                DispatchQueue.main.async { [weak self,weak phrase] in
+                    guard let self, let phrase, self.phrases.contains(where: { $0 === phrase }) else { return }
+                    phrase.result = result
+                    self.flush()
+                }
             }
         }
+        if trigger == nil { shortcuts.reset() }
+        phase = .recognizing; started = ProcessInfo.processInfo.systemUptime
+        tick()
         flush()
     }
     // A slow model must never block the next key-down. Deliver in order and
@@ -341,6 +335,8 @@ final class AppController: NSObject, NSApplicationDelegate {
                 }
             }
             deliveredAt = ProcessInfo.processInfo.systemUptime
+        case let .failure(error) where error as? MimoError == .cancelled:
+            if phrases.isEmpty { idle() }
         case let .failure(error):
             events.notice("recognition failed")
             report(error.localizedDescription,symbol:"exclamationmark.circle",label:"Ошибка")

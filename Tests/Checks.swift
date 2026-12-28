@@ -83,6 +83,8 @@ struct Checks {
         QuestionChecks.run(check)
         LexiconChecks.run(check)
         try HistoryChecks.run(check)
+        try DownsampleChecks.run(check)
+        try CaptureChecks.run(check)
         for route in [MicRoute.builtIn, .system, .device("fixture:USB-1")] {
             check(MicRoute(rawValue:route.rawValue) == route,"microphone selection round-trip")
         }
