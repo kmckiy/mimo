@@ -44,6 +44,42 @@ struct Checks {
         let signal = [Float](repeating:0,count:6400)+voice+[Float](repeating:0,count:6400)
         check(PCM.voiced(signal)?.count == 24800,"speech padding")
     }
+    static func insertionChecks() {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.clearContents()
+        check(PasteTransaction(board) != nil,"empty pasteboard")
+        let editorType = NSPasteboard.PasteboardType("io.github.kmckiy.mimo.rich-editor")
+        let initial = NSPasteboardItem()
+        initial.setString("Before",forType:.string)
+        initial.setData(Data([0,2,4,8]),forType:editorType)
+        board.writeObjects([initial])
+        guard let tx = PasteTransaction(board) else { fatalError("rich format rejected") }
+        let phrase = "Привет, как дела?"
+        check(tx.stage(phrase) && tx.ownsText,"stage transcript with custom editor metadata")
+        let editor = NSTextView(frame:NSRect(x:0,y:0,width:300,height:100))
+        editor.isRichText = false
+        editor.string = "One  two"
+        editor.setSelectedRange(NSRange(location:4,length:0))
+        check(editor.readSelection(from:board,type:.string),"AppKit accepts paste")
+        check(editor.string == "One " + phrase + " two","insert at caret without replacing the field")
+        tx.restore()
+        check(board.string(forType:.string) == "Before" && board.data(forType:editorType) == Data([0,2,4,8]),"restore plain and rich representations")
+        let pending = PasteTransaction(board)!
+        check(pending.stage("Second"),"stage a second result")
+        board.clearContents(); board.setString("User copy",forType:.string)
+        pending.restore()
+        check(board.string(forType:.string) == "User copy","do not overwrite newer clipboard")
+        board.clearContents()
+        board.setData(Data(),forType:PasteTransaction.concealed)
+        check(PasteTransaction(board) == nil,"preserve protected pasteboard")
+        check(Insertion.acceptsFocus(sameApp:true,switched:false,sameWindow:true,sameField:nil,clicked:false),"editor without AX node")
+        check(!Insertion.acceptsFocus(sameApp:false,switched:false,sameWindow:nil,sameField:nil,clicked:false),"never paste into another application")
+        check(!Insertion.acceptsFocus(sameApp:true,switched:true,sameWindow:true,sameField:true,clicked:false),"cancel after switching away and back")
+        check(!Insertion.acceptsFocus(sameApp:true,switched:false,sameWindow:false,sameField:true,clicked:false),"different window")
+        check(!Insertion.acceptsFocus(sameApp:true,switched:false,sameWindow:true,sameField:false,clicked:false),"different field")
+        check(!Insertion.acceptsFocus(sameApp:true,switched:false,sameWindow:true,sameField:nil,clicked:true),"ambiguous field after a click")
+    }
     static func main() throws {
         setbuf(stdout,nil)
         runGestureTests()
@@ -60,6 +96,7 @@ struct Checks {
         }
         if CommandLine.arguments.contains("--keys") {
             _ = NSApplication.shared
+            insertionChecks()
             let keys = Shortcuts()
             var actions: [Gesture.Action] = []
             keys.action = { actions.append($0) }
@@ -72,11 +109,18 @@ struct Checks {
             flags(0x100010,54); flags(0,54)
             flags(0x100010,54); flags(0,54)
             check(actions == [.start,.stop],"right command start and stop")
+            flags(0x100000,55); flags(0,55)
+            flags(0x100000,54); flags(0x120000,56); flags(0x100000,56); flags(0,54)
+            check(actions == [.start,.stop],"generic modifiers ignore left side and combos")
+            flags(0x100000,54); flags(0x100000,54); flags(0,54); flags(0,54)
+            flags(0x100000,54); flags(0,54)
+            check(actions == [.start,.stop,.start,.stop],"generic right Command and duplicate events")
+            actions.removeAll()
             check(keys.configure(.init(kind:.key,code:80,title:"F19"),mode:.hold),"F19 registration")
             check(keys.configure(.init(kind:.key,code:13,mask:2048,title:"⌥W"),mode:.toggle),"key combination registration")
             check(keys.configure(.modifier(61),mode:.toggle),"assign right Option")
             flags(0x80040,61); flags(0,61)
-            check(actions == [.start,.stop,.start],"right Option starts")
+            check(actions == [.start],"right Option starts")
             let demo = AppController()
             let menu = NSMenu()
             demo.redraw(menu)

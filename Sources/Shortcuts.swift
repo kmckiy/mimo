@@ -8,20 +8,27 @@ final class Shortcuts {
     var cancel: (() -> Void)?
     private(set) var binding = KeyBinding.defaultKey
     private var gesture = Gesture(.hybrid)
-    private var global: Any?, local: Any?, timer: Timer?
+    private var global: Any?, local: Any?, timer: Timer?, guardTimer: Timer?
     private var ref: EventHotKeyRef?, cancelRef: EventHotKeyRef?, handler: EventHandlerRef?
-    private var guardTimer: Timer?
     private var counts: [UInt32] = []
     private var lastFlags: UInt64 = 0
+    private var lastEdgeTime: TimeInterval = 0
     private static let signature: OSType = 0x4D494D4F
-    private var delay: DispatchWorkItem?
     var suspended = false { didSet { reset() } }
     private var physicalDown = false
+    // NX_DEVICE* flags distinguish sides. Some keyboards only report the
+    // aggregate family bit, in which case the event's keyCode identifies the side.
     private static let side: [Int:UInt64] = [
         54:0x10, 55:0x08, 56:0x02, 57:0x10000, 58:0x20, 59:0x01,
         60:0x04, 61:0x40, 62:0x2000, 63:0x800000
     ]
-    private static let cmdMask: UInt64 = 0x2000 | 0x7f | 0x800000
+    private static let family: [Int:UInt64] = [
+        54:0x100000, 55:0x100000, 56:0x20000, 57:0x10000, 58:0x80000,
+        59:0x40000, 60:0x20000, 61:0x80000, 62:0x40000, 63:0x800000
+    ]
+    private static let deviceMask: UInt64 = 0x207f
+    // Caps Lock is persistent, so do not treat it as a chord.
+    private static let chordMask: UInt64 = deviceMask | 0x9e0000
     init() {
         var types = [EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
                      EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased))]
@@ -39,7 +46,13 @@ final class Shortcuts {
             }
             return noErr
         },2,&types,Unmanaged.passUnretained(self).toOpaque(),&handler)
-        let mask: NSEvent.EventTypeMask = [.flagsChanged,.otherMouseDown,.otherMouseUp]
+    }
+    private func installMonitors() {
+        if let global { NSEvent.removeMonitor(global); self.global = nil }
+        if let local { NSEvent.removeMonitor(local); self.local = nil }
+        guard binding.kind != .key else { return }
+        let mask: NSEvent.EventTypeMask = binding.kind == .modifier
+            ? .flagsChanged : [.otherMouseDown,.otherMouseUp]
         global = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] in self?.observe($0) }
         local = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] e in self?.observe(e); return e }
     }
@@ -70,15 +83,23 @@ final class Shortcuts {
             ref = next
         }
         binding = newKey
+        installMonitors()
         guardTimer?.invalidate()
-        if binding.kind == .modifier {
-            // Recover a missed flagsChanged (e.g. secure input or a menu tracking loop).
-            // No text or key stream, only the bitmask of modifiers.
-            let watchdog = Timer(timeInterval:0.045,repeats:true) { [weak self] _ in
-                guard let self, !self.suspended, let bit = Self.side[self.binding.code] else { return }
+        guardTimer = nil
+        if binding.kind == .modifier, let bit = Self.side[binding.code], let family = Self.family[binding.code] {
+            // Some sessions deliver no global flagsChanged until permission is
+            // granted. A poll can start a press ONLY from the exact side bit.
+            let watchdog = Timer(timeInterval:0.045,repeats:true) { [weak self] clock in
+                guard let self, self.guardTimer === clock, !self.suspended else { return }
                 let bits = CGEventSource.flagsState(.combinedSessionState).rawValue
-                guard (bits ^ self.lastFlags) & bit != 0 else { return }
-                self.flags(bits, code:self.binding.code, at:ProcessInfo.processInfo.systemUptime-0.045)
+                if self.binding.code == 57 {
+                    guard (bits ^ self.lastFlags) & bit != 0 else { return }
+                } else if self.physicalDown {
+                    guard bits & bit == 0, bits & family == 0 || bits & Self.deviceMask != 0 else { return }
+                } else {
+                    guard bits & bit != 0 else { return }
+                }
+                self.flags(bits, code:self.binding.code, at:ProcessInfo.processInfo.systemUptime, polled:true)
             }
             watchdog.tolerance = 0.008
             guardTimer = watchdog
@@ -94,9 +115,9 @@ final class Shortcuts {
     }
     var canUseEscape: Bool { cancelRef != nil }
     func reset() {
-        delay?.cancel(); delay = nil
         timer?.invalidate(); timer = nil
         gesture.reset()
+        lastEdgeTime = ProcessInfo.processInfo.systemUptime
         lastFlags = CGEventSource.flagsState(.combinedSessionState).rawValue
         physicalDown = binding.kind == .modifier && lastFlags & (Self.side[binding.code] ?? 0) != 0
     }
@@ -113,33 +134,50 @@ final class Shortcuts {
     }
     #if TESTING
     func simulatedFlags(_ bits: UInt64, code: Int) {
-        flags(bits,code:code,at:ProcessInfo.processInfo.systemUptime+0.001)
+        flags(bits,code:code,at:nil)
     }
     #endif
-    private func flags(_ bits:UInt64, code:Int, at time:Double) {
-        guard let flag = Self.side[binding.code] else { return }
-        let other = bits & Self.cmdMask & ~flag
+    private func flags(_ bits:UInt64, code:Int, at time:TimeInterval?, polled: Bool = false) {
+        guard !suspended, binding.kind == .modifier,
+              let flag = Self.side[binding.code], let family = Self.family[binding.code] else { return }
+        if let time, time > 0 {
+            guard time >= lastEdgeTime else { return }
+            lastEdgeTime = time
+        }
+        let previous = lastFlags
+        lastFlags = bits
+        let other = bits & Self.chordMask & ~(flag | family)
         if binding.code == 57 {
-            if code == 57 && (bits ^ lastFlags) & flag != 0 && other == 0 {
+            if code == 57 && (bits ^ previous) & flag != 0 && other == 0 {
                 transition(true,checkChord:false); transition(false,checkChord:false)
             }
-            lastFlags = bits
             return
         }
-        lastFlags = bits
-        let nowDown = bits & flag != 0
-        if nowDown && other != 0 {
-            if let a = gesture.chord() { action?(a) }
-            physicalDown = true
+        let own = code == binding.code
+        let aggregateOnly = bits & Self.deviceMask == 0
+        let nowDown = bits & flag != 0 || (aggregateOnly && bits & family != 0 && (own || physicalDown))
+        if nowDown {
+            guard own || physicalDown else { return }
+            let opposite = !own && Self.family[code] == family
+            let alreadyHeld = !physicalDown && previous & family != 0
+            if other != 0 || opposite || alreadyHeld {
+                physicalDown = true
+                if let a = gesture.chord() { action?(a) }
+                return
+            }
+        } else if !own && bits & family != 0 {
+            // A different modifier cannot prove that our side has gone up.
             return
         }
-        if physicalDown == nowDown { return }
+        guard nowDown != physicalDown else { return }
         physicalDown = nowDown
-        if nowDown && code != binding.code { return }
-        transition(nowDown, checkChord: true)
-        if nowDown, CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType:.keyDown)
-                <= ProcessInfo.processInfo.systemUptime - time {
-            if let a = gesture.chord() { action?(a) }
+        transition(nowDown, checkChord:true, eventTime:time)
+        // A fast shortcut may already have reached the window server before
+        // its flagsChanged was delivered. Only compare real event timestamps.
+        if nowDown, !polled, let time, time > 0 {
+            let age = ProcessInfo.processInfo.systemUptime - time
+            let since = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType:.keyDown)
+            if since > 0, since < age, let a = gesture.chord() { action?(a) }
         }
     }
     // Counts only, no key codes or text. Do not start a take when ⌘ is part of e.g. ⌘C.
@@ -151,23 +189,21 @@ final class Shortcuts {
     private func chord() {
         if counts != eventCounts(), let a = gesture.chord() { action?(a) }
     }
-    private func transition(_ pressed: Bool, checkChord: Bool) {
-        let now = ProcessInfo.processInfo.systemUptime
+    private func transition(_ pressed: Bool, checkChord: Bool, eventTime:TimeInterval? = nil) {
+        let now = eventTime.flatMap { $0 > 0 ? $0 : nil } ?? ProcessInfo.processInfo.systemUptime
         if pressed {
             guard !gesture.down else { return }
             if checkChord { counts = eventCounts() }
             if let a = gesture.press(now,waitForChord:checkChord) { action?(a) }
             if checkChord {
-                let work = DispatchWorkItem { [weak self] in
-                    guard let self, self.gesture.down else { return }
+                // Count other events only during a press. The identity check
+                // keeps a cancelled timer from arming the next tap.
+                let clock = Timer(timeInterval:0.045,repeats:true) { [weak self] clock in
+                    guard let self, self.timer === clock, self.gesture.down else { return }
                     self.chord()
-                    if let a = self.gesture.arm() { self.action?(a) }
-                }
-                delay = work
-                DispatchQueue.main.asyncAfter(deadline:.now()+0.13, execute:work)
-                let clock = Timer(timeInterval:0.045,repeats:true) { [weak self] _ in
-                    guard let self, self.gesture.down else { return }
-                    self.chord()
+                    guard self.timer === clock else { return }
+                    if ProcessInfo.processInfo.systemUptime - now >= 0.13,
+                       let a = self.gesture.arm() { self.action?(a) }
                 }
                 timer = clock
                 RunLoop.main.add(clock, forMode:.common)
@@ -175,7 +211,6 @@ final class Shortcuts {
         } else {
             guard gesture.down else { return }
             timer?.invalidate(); timer = nil
-            delay?.cancel(); delay = nil
             if checkChord { chord() }
             if let a = gesture.release(now) { action?(a) }
         }

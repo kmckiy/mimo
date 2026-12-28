@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import OSLog
 import Carbon.HIToolbox
 
 final class AppController: NSObject, NSApplicationDelegate {
@@ -16,6 +17,13 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var started = 0.0
     private var lastFrames = 0, lastFramesTime = 0.0
     private var notification: String?
+    private var lastStatus: String?
+    private let events = Logger(subsystem:"io.github.kmckiy.mimo",category:"Delivery")
+    private func accessSummary() {
+        let mic = AVCaptureDevice.authorizationStatus(for:.audio) == .authorized
+        let post = Insertion.canPaste, access = Insertion.permitted, auto = automatic
+        events.notice("setup mic=\(mic,privacy:.public) ax=\(access,privacy:.public) paste=\(post,privacy:.public) auto=\(auto,privacy:.public)")
+    }
     private var observers: [NSObjectProtocol] = []
     private(set) var last: String?
     private let settings = UserDefaults.standard
@@ -30,7 +38,10 @@ final class AppController: NSObject, NSApplicationDelegate {
         case .recognizing: return "Распознаю · " + model.name
         case .idle:
             if let notification { return notification }
-            return automatic && Insertion.permitted ? "Готово · " + binding.title : "В буфер обмена · " + binding.title
+            if let lastStatus { return lastStatus }
+            if automatic && Insertion.canPaste { return "Автовставка · " + binding.title }
+            if automatic && Insertion.permitted { return "Доступ по приложениям · " + binding.title }
+            return "В буфер обмена · " + binding.title
         }
     }
     private var elapsed: Double { ProcessInfo.processInfo.systemUptime - started }
@@ -58,7 +69,12 @@ final class AppController: NSObject, NSApplicationDelegate {
             shortcuts.configure(.defaultKey,mode:mode)
             report("Сочетание занято. Используется правая ⌘",symbol:"exclamationmark.triangle")
         } else { idle() }
+        accessSummary()
         let nc = NSWorkspace.shared.notificationCenter
+        observers.append(nc.addObserver(forName:NSWorkspace.didActivateApplicationNotification,object:nil,queue:.main) { [weak self] _ in
+            guard let self, self.phase != .idle else { return }
+            Insertion.applicationSwitched()
+        })
         for name in [NSWorkspace.willSleepNotification,NSWorkspace.screensDidSleepNotification,NSWorkspace.sessionDidResignActiveNotification] {
             observers.append(nc.addObserver(forName:name,object:nil,queue:.main) { [weak self] _ in
                 self?.abort(); self?.forget()
@@ -68,15 +84,20 @@ final class AppController: NSObject, NSApplicationDelegate {
             self?.shortcuts.reset()
         })
         redraw(menu)
-        if !settings.bool(forKey:"shownMenu") {
+        if !settings.bool(forKey:"shownMenu") || !settings.bool(forKey:"reviewedPasteSetup") {
             settings.set(true,forKey:"shownMenu")
+            settings.set(true,forKey:"reviewedPasteSetup")
             DispatchQueue.main.asyncAfter(deadline:.now()+0.4) { [weak self] in self?.status.button?.performClick(nil) }
         }
+    }
+    func applicationShouldHandleReopen(_ sender:NSApplication, hasVisibleWindows flag:Bool) -> Bool {
+        if !recorder.visible { status.button?.performClick(nil) }
+        return true
     }
     func applicationWillTerminate(_ note:Notification) {
         observers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         pulse?.invalidate(); resetTimer?.invalidate()
-        mic.stop(); request?.cancel()
+        mic.stop(); request?.cancel(); Insertion.restoreClipboard()
     }
     func setModel(_ value:SpeechModel) {
         guard phase == .idle else { return }
@@ -117,7 +138,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                 DispatchQueue.main.async {
                     guard let self, self.phase == .idle else { return }
                     self.shortcuts.reset()
-                    if ok { self.report("Микрофон готов · "+self.binding.title,symbol:"checkmark") }
+                    if ok { self.accessSummary(); self.report("Нажмите ещё раз · "+self.binding.title,symbol:"checkmark") }
                     else { self.report("Нужен доступ к микрофону",symbol:"mic.slash") }
                 }
             }
@@ -144,13 +165,15 @@ final class AppController: NSObject, NSApplicationDelegate {
             else { report("Разрешите микрофон в меню mimo",symbol:"mic.slash") }
             return
         }
-        target = Insertion.capture()
+        lastStatus = nil
         do { try mic.start() }
         catch {
             shortcuts.reset(); target = nil
             report("Проверьте микрофон",symbol:"mic.slash"); return
         }
-        phase = .recording; started = ProcessInfo.processInfo.systemUptime
+        phase = .recording
+        target = Insertion.capture()
+        started = ProcessInfo.processInfo.systemUptime
         lastFrames = 0; lastFramesTime = 0
         resetTimer?.invalidate()
         shortcuts.enableCancel(true)
@@ -196,14 +219,10 @@ final class AppController: NSObject, NSApplicationDelegate {
                 switch result {
                 case let .success(text):
                     self.last = text
-                    switch Insertion.deliver(text,to:self.target,automatic:self.automatic) {
-                    case .inserted: self.report("Текст вставлен",symbol:"checkmark")
-                    case .copied: self.report("Скопировано · ⌘V",symbol:"doc.on.doc",label:"⌘V")
-                    case .focusChanged: self.report("Окно сменилось. Скопируйте из меню",symbol:"exclamationmark.circle")
-                    case .protected,.failed: self.report("Скопируйте фразу из меню",symbol:"exclamationmark.circle")
-                    }
+                    self.display(Insertion.deliver(text,to:self.target,automatic:self.automatic))
                 case let .failure(error):
-                    self.report(error.localizedDescription,symbol:"exclamationmark.circle")
+                    self.events.notice("recognition failed")
+                    self.report(error.localizedDescription,symbol:"exclamationmark.circle",label:"Ошибка")
                 }
             }
         }
@@ -214,11 +233,33 @@ final class AppController: NSObject, NSApplicationDelegate {
         shortcuts.enableCancel(false); shortcuts.reset()
         phase = .idle; idle()
     }
+    private func display(_ result:Insertion.Outcome) {
+        let code = result.rawValue
+        events.notice("delivery=\(code,privacy:.public)")
+        switch result {
+        case .inserted: report("Текст вставлен",symbol:"checkmark")
+        case .pasteRequested: report("Команда вставки отправлена",symbol:"checkmark")
+        case .copied: report("Скопировано · ⌘V",symbol:"doc.on.doc",label:"⌘V")
+        case .needsAccess: report("Нет доступа к вставке · ⌘V",symbol:"lock",label:"Доступ")
+        case .focusChanged: report("Поле ввода изменилось",symbol:"arrow.triangle.swap",label:"Смена поля")
+        case .protected: report("Защищённое поле ввода",symbol:"lock",label:"Защищено")
+        case .clipboardBusy: report("Буфер обмена недоступен",symbol:"lock",label:"Буфер")
+        case .failed: report("Не удалось вставить фразу",symbol:"exclamationmark.circle",label:"Вставка")
+        }
+    }
+    func pasteLast() {
+        guard let last,phase == .idle else { return }
+        // Let the menu close and the editor regain focus.
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.15) { [weak self] in
+            guard let self,self.phase == .idle,self.last == last else { return }
+            self.display(Insertion.deliver(last,to:Insertion.capture(),automatic:true))
+        }
+    }
     func copyLast() {
         guard let last, Insertion.copy(last) else { return }
         report("Скопировано · ⌘V",symbol:"doc.on.doc",label:"⌘V")
     }
-    func forget() { last = nil; if phase == .idle { idle() } }
+    func forget() { last = nil; lastStatus = nil; if phase == .idle { idle() } }
     private func idle() {
         resetTimer?.invalidate()
         notification = nil
@@ -230,6 +271,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         guard phase == .idle else { return }
         resetTimer?.invalidate()
         notification = text
+        lastStatus = text
         status.button?.toolTip = text; status.button?.setAccessibilityLabel("mimo. "+text)
         status.button?.image = NSImage(systemSymbolName:symbol,accessibilityDescription:text)
         status.button?.title = label.isEmpty ? "" : " "+label

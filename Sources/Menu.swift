@@ -90,7 +90,11 @@ extension AppController: NSMenuDelegate {
             }
             menu.line(phase == .recording ? "Отменить запись" : "Отменить распознавание","xmark.circle") { [weak self] in self?.abort() }
         }
+        if ready && automatic && !Insertion.canPaste {
+            menu.line("Настроить автовставку…","cursorarrow.click",hint:Insertion.permitted ? "Доступ к отдельным приложениям" : "Разрешите управление в macOS") { Insertion.offerPermission() }
+        }
         if last != nil {
+            menu.line("Вставить последнюю фразу","text.cursor",enabled:ready) { [weak self] in self?.pasteLast() }
             menu.line("Скопировать последнюю фразу","doc.on.doc") { [weak self] in self?.copyLast() }
         }
         menu.addItem(.separator())
@@ -145,13 +149,9 @@ extension AppController: NSMenuDelegate {
             UserDefaults.standard.set(self.automatic,forKey:"autoPaste")
             if self.automatic && !Insertion.permitted { Insertion.offerPermission() }
         }
-        if !Insertion.permitted {
-            prefs.line("Разрешить автовставку…","cursorarrow.click",enabled:ready,
-                       hint:"Права управления приложениями") { [weak self] in
-                self?.automatic = true
-                UserDefaults.standard.set(true,forKey:"autoPaste")
-                Insertion.offerPermission()
-            }
+        prefs.line("Доступ к приложениям…","cursorarrow.click",enabled:ready,
+                   hint:Insertion.canPaste ? "Вставка в активное поле разрешена" : "Проверьте разрешение macOS") {
+            Insertion.offerPermission()
         }
         let svc = SMAppService.mainApp
         prefs.line("Открывать при входе",selected:svc.status == .enabled) { [weak self] in
