@@ -1,0 +1,17 @@
+.DS_Store
+.build/
+.cache/
+*.xcuserstate
+xcuserdata/
+*.app/
+*.dmg
+*.zip
+*.wav
+*.aiff
+*.gguf
+*.mlmodelc/
+*.tzf
+*.onnx
+*.bin
+.env
+.env.*

@@ -1,0 +1,23 @@
+cmake_minimum_required(VERSION 3.20)
+project(mimo_whisper LANGUAGES C CXX OBJC OBJCXX)
+
+# Compile only the transcriber, including CPU fallback and the Metal shader sources.
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "")
+set(WHISPER_BUILD_IS_DEV OFF CACHE BOOL "")
+set(WHISPER_BUILD_TESTS OFF CACHE BOOL "")
+set(WHISPER_BUILD_EXAMPLES OFF CACHE BOOL "")
+set(WHISPER_BUILD_SERVER OFF CACHE BOOL "")
+set(WHISPER_CURL OFF CACHE BOOL "")
+set(GGML_NATIVE OFF CACHE BOOL "")
+set(GGML_CCACHE OFF CACHE BOOL "")
+set(GGML_OPENMP OFF CACHE BOOL "")
+set(GGML_BLAS OFF CACHE BOOL "")
+set(GGML_ACCELERATE ON CACHE BOOL "")
+set(GGML_METAL ON CACHE BOOL "")
+set(GGML_METAL_EMBED_LIBRARY ON CACHE BOOL "")
+add_subdirectory("${WHISPER_SRC}" whisper EXCLUDE_FROM_ALL)
+
+add_executable(mimo-whisper main.mm)
+set_target_properties(mimo-whisper PROPERTIES OBJCXX_STANDARD 17 OBJCXX_STANDARD_REQUIRED YES)
+target_link_libraries(mimo-whisper PRIVATE whisper "-framework Foundation")
+target_link_options(mimo-whisper PRIVATE -Wl,-dead_strip)

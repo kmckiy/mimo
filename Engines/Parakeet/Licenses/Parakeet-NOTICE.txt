@@ -1,0 +1,20 @@
+Mimo • Parakeet TDT 0.6B v3
+
+NVIDIA authored the original multilingual model.
+https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3
+
+Fluid Inference converted the model for Core ML. Mimo loads the required
+files from the following revision without further edits to the weights.
+https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/tree/7dd20fe6b1797d35f5e3307e8b1732d9a178edfe
+
+The model and its Core ML conversion are licensed under Creative Commons
+Attribution 4.0 International (CC BY 4.0).
+https://creativecommons.org/licenses/by/4.0/
+https://creativecommons.org/licenses/by/4.0/legalcode
+
+The helper links FluidAudio 0.18.4 by Fluid Inference and contributors
+under the Apache License, Version 2.0. See FluidAudio-LICENSE.txt.
+https://github.com/FluidInference/FluidAudio/tree/e0c6103bc87a88d25276cad491c86e757f58c865
+
+The FluidAudio package also includes the fastcluster wrapper.
+See fastcluster-LICENSE.txt for credits and license terms.
