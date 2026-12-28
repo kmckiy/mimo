@@ -11,6 +11,12 @@ final class AppController: NSObject, NSApplicationDelegate {
     private let mic = Microphone()
     private let shortcuts = Shortcuts()
     private let recorder = KeyRecorder()
+    private lazy var wordEditor = LexiconEditor()
+    #if TESTING
+    let textRules = TextRules(defaults:nil)
+    #else
+    let textRules = TextRules(defaults:.standard)
+    #endif
     private var target: Insertion.Target?
     private var currentTake: UUID?
     private(set) var route: MicRoute = .system
@@ -83,6 +89,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         shortcuts.cancel = { [weak self] in self?.abort() }
         recorder.onCommit = { [weak self] in self?.assign($0) ?? false }
         recorder.onEnd = { [weak self] in self?.shortcuts.suspended = false }
+        wordEditor.onEnd = { [weak self] in self?.shortcuts.suspended = false }
         let menu = NSMenu(title:"mimo")
         menu.delegate = self; menu.autoenablesItems = false
         status.menu = menu
@@ -122,7 +129,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
     }
     func applicationShouldHandleReopen(_ sender:NSApplication, hasVisibleWindows flag:Bool) -> Bool {
-        if !recorder.visible { status.button?.performClick(nil) }
+        if !recorder.visible && !wordEditor.visible { status.button?.performClick(nil) }
         return true
     }
     func applicationWillTerminate(_ note:Notification) {
@@ -159,6 +166,22 @@ final class AppController: NSObject, NSApplicationDelegate {
         idle()
         return true
     }
+    func editWord(item: TextRules.Item? = nil, suggested: String = "") {
+        guard phase == .idle, !recorder.visible, !wordEditor.visible, let button = status.button else { return }
+        let editID = item?.id
+        wordEditor.onSave = { [weak self] name, variants in
+            guard let self else { return "Меню закрыто." }
+            let error = self.textRules.save(id:editID,replacement:name,variants:variants)
+            if error == nil {
+                let note = self.textRules.enabled(.personal) ? "Слово сохранено" : "Сохранено · включите «Мои замены»"
+                self.report(note,symbol:"checkmark")
+            }
+            return error
+        }
+        shortcuts.suspended = true
+        wordEditor.show(button,replacement:item?.replacement ?? suggested,variants:item?.variants ?? [])
+        if !wordEditor.visible { shortcuts.suspended = false }
+    }
     func chooseKey() {
         guard phase == .idle,let button = status.button else { return }
         shortcuts.suspended = true
@@ -193,7 +216,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
     }
     func start(trigger:Double? = nil) {
-        guard phase != .recording, !recorder.visible else { return }
+        guard phase != .recording, !recorder.visible, !wordEditor.visible else { return }
         guard !IsSecureEventInputEnabled() else {
             shortcuts.reset(); report("Включён защищённый ввод",symbol:"lock"); return
         }
@@ -271,10 +294,10 @@ final class AppController: NSObject, NSApplicationDelegate {
         let phrase = Phrase(id:currentTake ?? UUID(),target:target)
         phrases.append(phrase)
         target = nil; currentTake = nil
-        let selected = model, code = language
+        let selected = model, code = language, rules = textRules.transform
         recognitionQueue.async { [weak self,weak phrase] in
             guard let phrase else { return }
-            let result = Result { try phrase.request.run(samples:audio, model:selected,language:code) }
+            let result = Result { try phrase.request.run(samples:audio,model:selected,language:code,textRules:rules) }
             DispatchQueue.main.async { [weak self,weak phrase] in
                 guard let self, let phrase, self.phrases.contains(where: { $0 === phrase }) else { return }
                 phrase.result = result

@@ -79,7 +79,7 @@ final class Recognition: @unchecked Sendable {
         failure = reason
         if let process, process.isRunning { process.terminate() }
     }
-    func run(samples: [Float], model: SpeechModel, language: String) throws -> String {
+    func run(samples: [Float], model: SpeechModel, language: String, textRules: DictationText = DictationText()) throws -> String {
         guard let voiced = PCM.voiced(samples) else { throw MimoError.silence }
         let p = Process()
         let file = root.appendingPathComponent("Helpers/mimo-" + model.rawValue)
@@ -113,6 +113,6 @@ final class Recognition: @unchecked Sendable {
         guard p.terminationStatus == 0 else { throw MimoError.engine }
         let result = String(decoding: bytes,as:UTF8.self).trimmingCharacters(in:.whitespacesAndNewlines)
         guard !result.isEmpty else { throw MimoError.silence }
-        return result
+        return textRules.apply(result)
     }
 }

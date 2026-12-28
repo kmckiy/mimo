@@ -16,7 +16,17 @@ final class Shortcuts {
     private var lastFlags: UInt64 = 0
     private var lastEdgeTime: TimeInterval = 0
     private static let signature: OSType = 0x4D494D4F
-    var suspended = false { didSet { reset() } }
+    var suspended = false {
+        didSet {
+            guard oldValue != suspended else { return }
+            // Let the dictionary editor use even a plain key bound by the user.
+            if suspended,let ref { UnregisterEventHotKey(ref); self.ref = nil }
+            if !suspended,binding.kind == .key,ref == nil {
+                ref = register(binding,id:1)
+            }
+            reset()
+        }
+    }
     private var physicalDown = false
     // NX_DEVICE* flags distinguish sides. Some keyboards only report the
     // aggregate family bit, in which case the event's keyCode identifies the side.

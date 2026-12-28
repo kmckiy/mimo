@@ -79,6 +79,9 @@ struct Checks {
     static func main() throws {
         setbuf(stdout,nil)
         runGestureTests()
+        TextRulesChecks.run(check)
+        QuestionChecks.run(check)
+        LexiconChecks.run(check)
         try HistoryChecks.run(check)
         for route in [MicRoute.builtIn, .system, .device("fixture:USB-1")] {
             check(MicRoute(rawValue:route.rawValue) == route,"microphone selection round-trip")
@@ -197,10 +200,19 @@ struct Checks {
             check(phrase?.submenu?.items.contains(where:{$0.title == "Вставить в поле"}) == true,"paste history entry from menu")
             check(phrase?.submenu?.items.contains(where:{$0.title == "Удалить фразу"}) == true,"remove one history entry")
             check(demo.history.clear(),"clear temporary menu fixture")
-            check(menu.items.count > 6 && menu.items.filter { $0.submenu != nil }.count == 6, "menu contents")
+            let words = menu.items.compactMap{$0.submenu}.first(where:{ $0.title == "Словарь" })
+            check(words?.items.first?.title == "Добавить слово…","dictionary directly accessible")
+            check(words?.items.contains(where:{$0.title == "Вопросительные знаки" && $0.state == .on}) == true,"questions enabled in menu")
+            check(demo.textRules.save(id:nil,replacement:"PocketCloud",variants:["покет клауд"]) == nil,"add via menu model")
+            demo.redraw(menu)
+            let saved = menu.items.compactMap{$0.submenu}.first(where:{ $0.title == "Словарь" })?.items.compactMap{$0.submenu}.first
+            check(saved?.items.first?.title == "PocketCloud","word appears in menu")
+            check(menu.items.count > 6 && menu.items.filter { $0.submenu != nil }.count == 7, "menu contents")
             check(menu.items.compactMap{$0.submenu}.first(where:{ $0.title.hasPrefix("Модель") })?.items.count == 3, "three model choices")
         }
-        if CommandLine.arguments.count == 4 {
+        if CommandLine.arguments.count == 4 && CommandLine.arguments[1] == "--mixed" {
+            try TextRulesChecks.speech(check,root: URL(fileURLWithPath:CommandLine.arguments[2]).appendingPathComponent("Contents"), directory:URL(fileURLWithPath:CommandLine.arguments[3]))
+        } else if CommandLine.arguments.count == 4 {
             let root = URL(fileURLWithPath:CommandLine.arguments[1]).appendingPathComponent("Contents")
             for model in SpeechModel.allCases {
                 for (idx,code) in ["ru","en"].enumerated() {

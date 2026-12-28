@@ -98,6 +98,7 @@ extension AppController: NSMenuDelegate {
             menu.line("Скопировать последнюю фразу","doc.on.doc") { [weak self] in self?.copyLast() }
         }
         addHistory(to:menu,ready:ready)
+        addDictionary(to:menu,ready:ready)
         menu.addItem(.separator())
         addInputs(to:menu,ready:ready)
         let models = menu.group("Модель · " + model.name,"waveform",enabled:ready)
