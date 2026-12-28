@@ -7,6 +7,8 @@ final class Shortcuts {
     var action: ((Gesture.Action) -> Void)?
     var cancel: (() -> Void)?
     private(set) var binding = KeyBinding.defaultKey
+    /// Timestamp of the edge which produced the current action, in system uptime seconds.
+    private(set) var lastTriggerTime: TimeInterval = 0
     private var gesture = Gesture(.hybrid)
     private var global: Any?, local: Any?, timer: Timer?, guardTimer: Timer?
     private var ref: EventHotKeyRef?, cancelRef: EventHotKeyRef?, handler: EventHandlerRef?
@@ -41,8 +43,13 @@ final class Shortcuts {
             let owner = Unmanaged<Shortcuts>.fromOpaque(opaque).takeUnretainedValue()
             let pressed = GetEventKind(event) == UInt32(kEventHotKeyPressed)
             if !owner.suspended {
-                if key.id == 2 { if pressed { owner.cancel?() } }
-                else { owner.transition(pressed, checkChord: false) }
+                let time = GetEventTime(event)
+                if key.id == 2 {
+                    if pressed {
+                        owner.lastTriggerTime = Shortcuts.timestamp(time)
+                        owner.cancel?()
+                    }
+                } else { owner.transition(pressed, checkChord:false, eventTime:time) }
             }
             return noErr
         },2,&types,Unmanaged.passUnretained(self).toOpaque(),&handler)
@@ -116,16 +123,19 @@ final class Shortcuts {
     var canUseEscape: Bool { cancelRef != nil }
     func reset() {
         timer?.invalidate(); timer = nil
+        // A start/stop/cancel callback may reset us synchronously while the
+        // physical modifier is still held. Its next down is a repeat until up.
+        let held = gesture.down && physicalDown
         gesture.reset()
         lastEdgeTime = ProcessInfo.processInfo.systemUptime
         lastFlags = CGEventSource.flagsState(.combinedSessionState).rawValue
-        physicalDown = binding.kind == .modifier && lastFlags & (Self.side[binding.code] ?? 0) != 0
+        physicalDown = binding.kind == .modifier && (held || lastFlags & (Self.side[binding.code] ?? 0) != 0)
     }
     private func observe(_ event: NSEvent) {
         guard !suspended else { return }
         if binding.kind == .mouse {
             if (event.type == .otherMouseDown || event.type == .otherMouseUp) && event.buttonNumber == binding.code {
-                transition(event.type == .otherMouseDown, checkChord:false)
+                transition(event.type == .otherMouseDown, checkChord:false, eventTime:event.timestamp)
             }
             return
         }
@@ -133,8 +143,8 @@ final class Shortcuts {
         flags(UInt64(event.modifierFlags.rawValue),code:Int(event.keyCode),at:event.timestamp)
     }
     #if TESTING
-    func simulatedFlags(_ bits: UInt64, code: Int) {
-        flags(bits,code:code,at:nil)
+    func simulatedFlags(_ bits: UInt64, code: Int, at time: TimeInterval? = nil) {
+        flags(bits,code:code,at:time,polled:true)
     }
     #endif
     private func flags(_ bits:UInt64, code:Int, at time:TimeInterval?, polled: Bool = false) {
@@ -149,7 +159,8 @@ final class Shortcuts {
         let other = bits & Self.chordMask & ~(flag | family)
         if binding.code == 57 {
             if code == 57 && (bits ^ previous) & flag != 0 && other == 0 {
-                transition(true,checkChord:false); transition(false,checkChord:false)
+                transition(true,checkChord:false,eventTime:time)
+                transition(false,checkChord:false,eventTime:time)
             }
             return
         }
@@ -162,7 +173,7 @@ final class Shortcuts {
             let alreadyHeld = !physicalDown && previous & family != 0
             if other != 0 || opposite || alreadyHeld {
                 physicalDown = true
-                if let a = gesture.chord() { action?(a) }
+                cancelChord(at:time)
                 return
             }
         } else if !own && bits & family != 0 {
@@ -171,14 +182,16 @@ final class Shortcuts {
         }
         guard nowDown != physicalDown else { return }
         physicalDown = nowDown
-        transition(nowDown, checkChord:true, eventTime:time)
         // A fast shortcut may already have reached the window server before
-        // its flagsChanged was delivered. Only compare real event timestamps.
+        // its flagsChanged was delivered. Reject it BEFORE starting or stopping
+        // a take. Only real event timestamps can establish the order.
+        if nowDown { counts = eventCounts() }
         if nowDown, !polled, let time, time > 0 {
             let age = ProcessInfo.processInfo.systemUptime - time
             let since = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType:.keyDown)
-            if since > 0, since < age, let a = gesture.chord() { action?(a) }
+            if since > 0, since < age { return }
         }
+        transition(nowDown, checkChord:true, eventTime:time)
     }
     // Counts only, no key codes or text. Do not start a take when ⌘ is part of e.g. ⌘C.
     private func eventCounts() -> [UInt32] {
@@ -186,33 +199,42 @@ final class Shortcuts {
             CGEventSource.counterForEventType(.combinedSessionState, eventType: $0)
         }
     }
-    private func chord() {
-        if counts != eventCounts(), let a = gesture.chord() { action?(a) }
+    private static func timestamp(_ time: TimeInterval?) -> TimeInterval {
+        if let time, time > 0 { return time }
+        return ProcessInfo.processInfo.systemUptime
+    }
+    private func send(_ value: Gesture.Action, at time: TimeInterval) {
+        lastTriggerTime = time
+        action?(value)
+    }
+    private func cancelChord(at time: TimeInterval?) {
+        guard let value = gesture.chord() else { return }
+        timer?.invalidate(); timer = nil
+        send(value, at:Self.timestamp(time))
     }
     private func transition(_ pressed: Bool, checkChord: Bool, eventTime:TimeInterval? = nil) {
-        let now = eventTime.flatMap { $0 > 0 ? $0 : nil } ?? ProcessInfo.processInfo.systemUptime
+        let now = Self.timestamp(eventTime)
         if pressed {
-            guard !gesture.down else { return }
-            if checkChord { counts = eventCounts() }
-            if let a = gesture.press(now,waitForChord:checkChord) { action?(a) }
-            if checkChord {
-                // Count other events only during a press. The identity check
-                // keeps a cancelled timer from arming the next tap.
-                let clock = Timer(timeInterval:0.045,repeats:true) { [weak self] clock in
+            guard let value = gesture.press(now) else { return }
+            if checkChord && value == .start {
+                // This timer only cancels a take when a chord develops. It
+                // never delays recording and cannot affect a later press.
+                let clock = Timer(timeInterval:0.01,repeats:true) { [weak self] clock in
                     guard let self, self.timer === clock, self.gesture.down else { return }
-                    self.chord()
-                    guard self.timer === clock else { return }
-                    if ProcessInfo.processInfo.systemUptime - now >= 0.13,
-                       let a = self.gesture.arm() { self.action?(a) }
+                    if self.counts != self.eventCounts() { self.cancelChord(at:nil) }
                 }
                 timer = clock
                 RunLoop.main.add(clock, forMode:.common)
             }
+            // Install state before calling out: the callback can reset it.
+            send(value, at:now)
         } else {
             guard gesture.down else { return }
+            let chord = checkChord && timer != nil && counts != eventCounts()
             timer?.invalidate(); timer = nil
-            if checkChord { chord() }
-            if let a = gesture.release(now) { action?(a) }
+            let cancelled = chord ? gesture.chord() : nil
+            let released = gesture.release(now)
+            if let value = cancelled ?? released { send(value, at:now) }
         }
     }
 }

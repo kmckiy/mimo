@@ -127,10 +127,18 @@ enum Insertion {
     private static var activation = 0
     static func applicationSwitched() { activation &+= 1 }
 
-    static func capture() -> Target? {
+    /// Capture the app synchronously. A slow accessibility server must never
+    /// block the main thread while it is watching for the microphone key-up.
+    static func destination() -> Target? {
         guard let app = NSWorkspace.shared.frontmostApplication,
               app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return nil }
-        let secure = IsSecureEventInputEnabled()
+        return Target(app:app,window:nil,element:nil,secure:IsSecureEventInputEnabled(),
+                      clicks:clicks(),activations:activation)
+    }
+
+    static func capture() -> Target? { destination().map(resolve) }
+    static func resolve(_ base:Target) -> Target {
+        let app = base.app, secure = base.secure
         var window: AXUIElement?, field: AXUIElement?
         if !secure, authorized(app) {
             let process = AXUIElementCreateApplication(app.processIdentifier)
@@ -141,7 +149,7 @@ enum Insertion {
         }
         let protected = secure || field.map(secureField) == true
         if let node = field, !stableTextRole(node) { field = nil }
-        return Target(app:app,window:window,element:field,secure:protected,clicks:clicks(),activations:activation)
+        return Target(app:app,window:window,element:field,secure:protected,clicks:base.clicks,activations:base.activations)
     }
 
     static func acceptsFocus(sameApp:Bool, switched:Bool, sameWindow:Bool?,

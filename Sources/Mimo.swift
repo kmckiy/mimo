@@ -12,7 +12,26 @@ final class AppController: NSObject, NSApplicationDelegate {
     private let shortcuts = Shortcuts()
     private let recorder = KeyRecorder()
     private var target: Insertion.Target?
-    private var request: Recognition?
+    private var currentTake: UUID?
+    private(set) var route: MicRoute = .system
+    #if TESTING
+    let history = DictationHistory(directory:URL(fileURLWithPath:FileManager.default.currentDirectoryPath).appendingPathComponent(".build/mimo-test-"+UUID().uuidString))
+    #else
+    let history = DictationHistory()
+    #endif
+    private var lastEntryID: UUID?
+    private(set) var historyEnabled = true
+    private(set) var saveFailed = false
+    private final class Phrase {
+        let id: UUID
+        let request = Recognition()
+        var target: Insertion.Target?
+        var result: Result<String,Error>?
+        init(id:UUID, target:Insertion.Target?) { self.id = id; self.target = target }
+    }
+    private var phrases: [Phrase] = []
+    private let recognitionQueue = DispatchQueue(label:"io.github.kmckiy.mimo.transcribe",qos:.userInitiated)
+    private var deliveredAt = -Double.infinity
     private var pulse: Timer?, resetTimer: Timer?
     private var started = 0.0
     private var lastFrames = 0, lastFramesTime = 0.0
@@ -28,7 +47,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     private(set) var last: String?
     private let settings = UserDefaults.standard
     private(set) var model: SpeechModel = .parakeet
-    private(set) var mode: PressMode = .hybrid
+    private(set) var mode: PressMode = .hold
     var binding: KeyBinding { shortcuts.binding }
     var language: String { model.language(settings.string(forKey:"lang."+model.rawValue) ?? (model == .tiny ? "ru" : "auto")) }
     var automatic = true
@@ -49,10 +68,14 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ note:Notification) {
         NSApp.setActivationPolicy(.accessory)
-        settings.register(defaults:["autoPaste":true])
+        settings.register(defaults:["autoPaste":true,"historyEnabled":true])
+        historyEnabled = settings.bool(forKey:"historyEnabled")
         automatic = settings.bool(forKey:"autoPaste")
         model = SpeechModel(rawValue:settings.string(forKey:"model") ?? "") ?? .parakeet
-        mode = PressMode(rawValue:settings.string(forKey:"mode") ?? "") ?? .hybrid
+        mode = PressMode(rawValue:settings.string(forKey:"mode") ?? "") ?? .hold
+        route = MicRoute(rawValue:settings.string(forKey:"micRoute") ?? "") ??
+            (MicRoute.internalUID() == nil ? .system : .builtIn)
+        mic.prepare(route)
         var key = KeyBinding.defaultKey
         if let data = settings.data(forKey:"key"), let value = try? JSONDecoder().decode(KeyBinding.self,from:data),
            value.valid { key = value }
@@ -65,6 +88,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         status.menu = menu
         status.button?.font = .monospacedDigitSystemFont(ofSize:12,weight:.medium)
         status.button?.imagePosition = .imageLeading
+        if key.kind == .modifier && key.code == 57 { mode = .toggle }
         if !shortcuts.configure(key,mode:mode) {
             shortcuts.configure(.defaultKey,mode:mode)
             report("Сочетание занято. Используется правая ⌘",symbol:"exclamationmark.triangle")
@@ -77,13 +101,20 @@ final class AppController: NSObject, NSApplicationDelegate {
         })
         for name in [NSWorkspace.willSleepNotification,NSWorkspace.screensDidSleepNotification,NSWorkspace.sessionDidResignActiveNotification] {
             observers.append(nc.addObserver(forName:name,object:nil,queue:.main) { [weak self] _ in
-                self?.abort(); self?.forget()
+                self?.abort(); self?.mic.invalidate(); self?.forget()
             })
         }
-        observers.append(nc.addObserver(forName:NSWorkspace.didWakeNotification,object:nil,queue:.main) { [weak self] _ in
-            self?.shortcuts.reset()
-        })
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+            observers.append(nc.addObserver(forName:name,object:nil,queue:.main) { [weak self] _ in
+                guard let self, self.phase == .idle else { return }
+                self.shortcuts.reset()
+                self.mic.prepare(self.route)
+            })
+        }
         redraw(menu)
+        if settings.bool(forKey:"reviewedPasteSetup"), AVCaptureDevice.authorizationStatus(for:.audio) == .notDetermined {
+            allowMicrophone()
+        }
         if !settings.bool(forKey:"shownMenu") || !settings.bool(forKey:"reviewedPasteSetup") {
             settings.set(true,forKey:"shownMenu")
             settings.set(true,forKey:"reviewedPasteSetup")
@@ -97,7 +128,14 @@ final class AppController: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ note:Notification) {
         observers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         pulse?.invalidate(); resetTimer?.invalidate()
-        mic.stop(); request?.cancel(); Insertion.restoreClipboard()
+        mic.shutdown(); phrases.forEach { $0.request.cancel() }; Insertion.restoreClipboard()
+    }
+    func setRoute(_ value:MicRoute) {
+        guard phase == .idle, value == .system || MicRoute.inputs().contains(where:{ $0.route == value }) else { return }
+        route = value
+        settings.set(value.rawValue,forKey:"micRoute")
+        mic.prepare(value)
+        idle()
     }
     func setModel(_ value:SpeechModel) {
         guard phase == .idle else { return }
@@ -138,7 +176,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                 DispatchQueue.main.async {
                     guard let self, self.phase == .idle else { return }
                     self.shortcuts.reset()
-                    if ok { self.accessSummary(); self.report("Нажмите ещё раз · "+self.binding.title,symbol:"checkmark") }
+                    if ok { self.mic.prepare(self.route); self.accessSummary(); self.report("Нажмите ещё раз · "+self.binding.title,symbol:"checkmark") }
                     else { self.report("Нужен доступ к микрофону",symbol:"mic.slash") }
                 }
             }
@@ -148,14 +186,14 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
     private func handle(_ action:Gesture.Action) {
         switch (phase,action) {
-        case (.idle,.start): start()
-        case (.recording,.stop), (.recording,.start): finish()
-        case (.recording,.cancel): abort()
+        case (.idle,.start), (.recognizing,.start): start(trigger:shortcuts.lastTriggerTime)
+        case (.recording,.stop), (.recording,.start): finish(trigger:shortcuts.lastTriggerTime)
+        case (.recording,.cancel): cancelTake()
         default: break
         }
     }
-    func start() {
-        guard phase == .idle, !recorder.visible else { return }
+    func start(trigger:Double? = nil) {
+        guard phase != .recording, !recorder.visible else { return }
         guard !IsSecureEventInputEnabled() else {
             shortcuts.reset(); report("Включён защищённый ввод",symbol:"lock"); return
         }
@@ -166,20 +204,29 @@ final class AppController: NSObject, NSApplicationDelegate {
             return
         }
         lastStatus = nil
-        do { try mic.start() }
-        catch {
-            shortcuts.reset(); target = nil
-            report("Проверьте микрофон",symbol:"mic.slash"); return
-        }
+        started = trigger ?? ProcessInfo.processInfo.systemUptime
+        mic.start(route,at:started)
         phase = .recording
-        target = Insertion.capture()
-        started = ProcessInfo.processInfo.systemUptime
         lastFrames = 0; lastFramesTime = 0
-        resetTimer?.invalidate()
-        shortcuts.enableCancel(true)
-        let t = Timer(timeInterval:0.1,repeats:true) { [weak self] _ in self?.tick() }
+        resetTimer?.invalidate(); pulse?.invalidate()
+        let t = Timer(timeInterval:0.06,repeats:true) { [weak self] _ in self?.tick() }
         RunLoop.main.add(t,forMode:.common); pulse = t
         tick()
+        guard phase == .recording else { return }
+        shortcuts.enableCancel(true)
+        let id = UUID()
+        currentTake = id
+        target = Insertion.destination()
+        if automatic, let base = target {
+            DispatchQueue.global(qos:.userInitiated).async { [weak self] in
+                let resolved = Insertion.resolve(base)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    if self.currentTake == id { self.target = resolved }
+                    else { self.phrases.first(where:{ $0.id == id })?.target = resolved }
+                }
+            }
+        }
     }
     private func tick() {
         guard phase != .idle else { return }
@@ -188,7 +235,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             let sound = mic.state
             if sound.count != lastFrames { lastFrames = sound.count; lastFramesTime = elapsed }
             if !mic.running || sound.error || elapsed - lastFramesTime > 4 {
-                abort(); report("Проверьте микрофон",symbol:"mic.slash"); return
+                cancelTake(); mic.invalidate(); mic.prepare(route); report("Выберите микрофон в меню",symbol:"mic.slash",label:"Микрофон"); return
             }
             if elapsed >= Double(PCM.maxSeconds) { finish(); return }
             status.button?.image = Brand.live(sound.level,phase:elapsed)
@@ -201,37 +248,96 @@ final class AppController: NSObject, NSApplicationDelegate {
         status.button?.toolTip = caption
         status.button?.setAccessibilityLabel("mimo. " + caption)
     }
-    func finish() {
+    func finish(trigger:Double? = nil) {
         guard phase == .recording else { return }
-        let audio = mic.stop()
+        let inputError = mic.state.error
+        let audio = mic.stop(at:trigger)
+        if trigger == nil { shortcuts.reset() }
+        if audio.isEmpty || inputError {
+            target = nil; currentTake = nil
+            if !phrases.isEmpty {
+                phase = .recognizing; tick(); flush()
+            } else {
+                pulse?.invalidate(); shortcuts.enableCancel(false); phase = .idle
+                if inputError {
+                    mic.invalidate()
+                    report("Выберите микрофон в меню",symbol:"mic.slash",label:"Микрофон")
+                } else { idle() }
+            }
+            return
+        }
         phase = .recognizing; started = ProcessInfo.processInfo.systemUptime
-        shortcuts.reset(); tick()
-        let job = Recognition(); request = job
+        tick()
+        let phrase = Phrase(id:currentTake ?? UUID(),target:target)
+        phrases.append(phrase)
+        target = nil; currentTake = nil
         let selected = model, code = language
-        DispatchQueue.global(qos:.userInitiated).async { [weak self] in
-            let result = Result { try job.run(samples:audio, model:selected,language:code) }
-            DispatchQueue.main.async { [weak self] in
-                guard let self,self.request === job else { return }
-                self.request = nil
-                self.pulse?.invalidate(); self.shortcuts.enableCancel(false); self.shortcuts.reset()
-                self.phase = .idle
-                defer { self.target = nil }
-                switch result {
-                case let .success(text):
-                    self.last = text
-                    self.display(Insertion.deliver(text,to:self.target,automatic:self.automatic))
-                case let .failure(error):
-                    self.events.notice("recognition failed")
-                    self.report(error.localizedDescription,symbol:"exclamationmark.circle",label:"Ошибка")
+        recognitionQueue.async { [weak self,weak phrase] in
+            guard let phrase else { return }
+            let result = Result { try phrase.request.run(samples:audio, model:selected,language:code) }
+            DispatchQueue.main.async { [weak self,weak phrase] in
+                guard let self, let phrase, self.phrases.contains(where: { $0 === phrase }) else { return }
+                phrase.result = result
+                self.flush()
+            }
+        }
+        flush()
+    }
+    // A slow model must never block the next key-down. Deliver in order and
+    // avoid injecting a paste shortcut while the user is holding a modifier.
+    private func flush() {
+        guard phase != .recording else { return }
+        guard let first = phrases.first else {
+            phase = .idle; pulse?.invalidate(); shortcuts.enableCancel(false); idle()
+            return
+        }
+        guard let result = first.result else { return }
+        let delay = 1.0 - (ProcessInfo.processInfo.systemUptime-deliveredAt)
+        if delay > 0 {
+            DispatchQueue.main.asyncAfter(deadline:.now()+delay) { [weak self,weak first] in
+                guard let self, let first, self.phrases.first === first else { return }
+                self.flush()
+            }
+            return
+        }
+        phrases.removeFirst()
+        if phrases.isEmpty {
+            phase = .idle; pulse?.invalidate()
+            shortcuts.enableCancel(false)
+        }
+        switch result {
+        case let .success(text):
+            let output = Insertion.deliver(text,to:first.target,automatic:automatic)
+            display(output)
+            if output != .protected {
+                last = text
+                lastEntryID = nil
+                if historyEnabled {
+                    saveFailed = !history.add(text,model:model)
+                    if !saveFailed { lastEntryID = history.entries.first?.id }
                 }
             }
+            deliveredAt = ProcessInfo.processInfo.systemUptime
+        case let .failure(error):
+            events.notice("recognition failed")
+            report(error.localizedDescription,symbol:"exclamationmark.circle",label:"Ошибка")
+        }
+        if !phrases.isEmpty { flush() }
+    }
+    private func cancelTake() {
+        mic.stop()
+        currentTake = nil; target = nil
+        shortcuts.reset()
+        if !phrases.isEmpty {
+            phase = .recognizing; started = ProcessInfo.processInfo.systemUptime
+            tick(); flush()
+        } else {
+            pulse?.invalidate(); shortcuts.enableCancel(false); phase = .idle; idle()
         }
     }
     func abort() {
-        request?.cancel(); request = nil; target = nil
-        mic.stop(); pulse?.invalidate()
-        shortcuts.enableCancel(false); shortcuts.reset()
-        phase = .idle; idle()
+        phrases.forEach { $0.request.cancel() }; phrases.removeAll()
+        cancelTake()
     }
     private func display(_ result:Insertion.Outcome) {
         let code = result.rawValue
@@ -247,6 +353,32 @@ final class AppController: NSObject, NSApplicationDelegate {
         case .failed: report("Не удалось вставить фразу",symbol:"exclamationmark.circle",label:"Вставка")
         }
     }
+    func toggleHistory() {
+        historyEnabled.toggle()
+        settings.set(historyEnabled,forKey:"historyEnabled")
+        saveFailed = false
+        report(historyEnabled ? "История включена" : "История приостановлена",symbol:"clock")
+    }
+    func deleteEntry(_ id:UUID) {
+        guard history.remove(id) else { report("Не удалось удалить",symbol:"exclamationmark.triangle"); return }
+        if id == lastEntryID { forget() }
+        saveFailed = false
+        report("Фраза удалена",symbol:"trash")
+    }
+    func clearHistory() {
+        guard history.clear() else { report("Не удалось очистить историю",symbol:"exclamationmark.triangle"); return }
+        forget(); saveFailed = false
+        report("История очищена",symbol:"trash")
+    }
+    func copyEntry(_ text:String) {
+        if Insertion.copy(text) { report("Скопировано · ⌘V",symbol:"doc.on.doc",label:"⌘V") }
+    }
+    func pasteEntry(_ entry:DictationHistory.Entry) {
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.15) { [weak self] in
+            guard let self, self.phase == .idle,self.history.entries.contains(where:{ $0.id == entry.id }) else { return }
+            self.display(Insertion.deliver(entry.text,to:Insertion.capture(),automatic:true))
+        }
+    }
     func pasteLast() {
         guard let last,phase == .idle else { return }
         // Let the menu close and the editor regain focus.
@@ -259,7 +391,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         guard let last, Insertion.copy(last) else { return }
         report("Скопировано · ⌘V",symbol:"doc.on.doc",label:"⌘V")
     }
-    func forget() { last = nil; lastStatus = nil; if phase == .idle { idle() } }
+    func forget() { last = nil; lastEntryID = nil; lastStatus = nil; if phase == .idle { idle() } }
     private func idle() {
         resetTimer?.invalidate()
         notification = nil

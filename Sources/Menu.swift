@@ -97,7 +97,9 @@ extension AppController: NSMenuDelegate {
             menu.line("Вставить последнюю фразу","text.cursor",enabled:ready) { [weak self] in self?.pasteLast() }
             menu.line("Скопировать последнюю фразу","doc.on.doc") { [weak self] in self?.copyLast() }
         }
+        addHistory(to:menu,ready:ready)
         menu.addItem(.separator())
+        addInputs(to:menu,ready:ready)
         let models = menu.group("Модель · " + model.name,"waveform",enabled:ready)
         for option in SpeechModel.allCases {
             models.line(option.name,selected:option == model,hint:option.summary) { [weak self] in
@@ -162,10 +164,84 @@ extension AppController: NSMenuDelegate {
             } catch { self?.report("Проверьте объекты входа macOS",symbol:"exclamationmark.triangle") }
         }
         prefs.addItem(.separator())
-        prefs.line("Забыть последнюю фразу","eraser",enabled:last != nil) { [weak self] in self?.forget() }
-        prefs.line("Только на этом Mac","lock",enabled:false,hint:"Без сети и сохранения записей") {}
+        prefs.line("Забыть последнюю фразу","eraser",enabled:last != nil,hint:"Только в памяти, не в истории") { [weak self] in self?.forget() }
+        prefs.line("Только на этом Mac","lock",enabled:false,hint:"Без сети и сохранения аудио") {}
         let v = Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "dev"
         prefs.line("mimo  \(v)","info.circle",enabled:false) {}
         menu.line("Завершить mimo","power") { NSApp.terminate(nil) }
+    }
+}
+
+extension AppController {
+    private func addInputs(to menu:NSMenu, ready:Bool) {
+        let inputs = MicRoute.inputs()
+        let current = inputs.first { $0.route == route }
+        let name: String
+        switch route {
+        case .system: name = "Системный"
+        case .builtIn: name = current == nil ? "Недоступен" : "Встроенный"
+        case .device: name = current.map { String($0.name.prefix(23)) } ?? "Отключён"
+        }
+        let sub = menu.group("Микрофон · " + name,"mic",enabled:ready)
+        sub.line("Как в macOS",selected:route == .system,hint:inputs.first(where: { $0.isDefault })?.name) { [weak self] in
+            self?.setRoute(.system)
+        }
+        sub.addItem(.separator())
+        if route != .system && current == nil {
+            sub.line("Устройство отключено",selected:true,enabled:false,hint:"Выберите доступный микрофон") {}
+        }
+        for item in inputs {
+            let input = item.route
+            let hint = item.builtIn ? "Быстрый старт без Bluetooth" : (item.bluetooth ? "Bluetooth" : nil)
+            sub.line(item.builtIn ? "Встроенный микрофон Mac" : item.name,
+                     selected:input == route,hint:hint) { [weak self] in self?.setRoute(input) }
+        }
+        sub.addItem(.separator())
+        sub.line("Только для mimo",enabled:false,hint:"Системный вход не меняется") {}
+    }
+
+    private func addHistory(to menu:NSMenu, ready:Bool) {
+        let entries = history.entries
+        let sub = menu.group("История диктовки","clock.arrow.circlepath",enabled:ready)
+        sub.line("Сохранять историю",selected:historyEnabled,hint:"До 50 фраз на этом Mac · без аудио") { [weak self] in
+            self?.toggleHistory()
+        }
+        sub.addItem(.separator())
+        if history.hasLoadError || saveFailed {
+            sub.line("Ошибка доступа к истории",enabled:false,hint:"Новые записи не сохранены") {}
+        } else if entries.isEmpty {
+            sub.line(historyEnabled ? "Здесь появятся ваши фразы" : "Сохранение приостановлено",enabled:false) {}
+        }
+        if !entries.isEmpty {
+            let stamp = DateFormatter()
+            stamp.locale = Locale(identifier:"ru_RU")
+            stamp.dateFormat = "d MMM · HH:mm"
+            var group = sub
+            for (index,entry) in entries.enumerated() {
+                if index == 8 {
+                    sub.addItem(.separator())
+                    group = sub.group("Более ранние · \(entries.count-8)","clock")
+                }
+                let line = entry.text.prefix(200).split(whereSeparator:{ $0.isWhitespace }).joined(separator:" ")
+                let short = String(line.prefix(40)) + (line.count > 40 ? "…" : "")
+                let row = NSMenuItem(title:short,action:nil,keyEquivalent:"")
+                let when = stamp.string(from:entry.date) + " · " + entry.model.name
+                if #available(macOS 14.4,*) { row.subtitle = when }
+                row.toolTip = String(entry.text.prefix(1400))
+                let options = NSMenu(title:short)
+                options.autoenablesItems = false
+                row.submenu = options; group.addItem(row)
+                options.addItem(.sectionHeader(title:when))
+                options.line("Вставить в поле","text.cursor") { [weak self] in self?.pasteEntry(entry) }
+                options.line("Скопировать","doc.on.doc") { [weak self] in self?.copyEntry(entry.text) }
+                options.addItem(.separator())
+                options.line("Удалить фразу","trash") { [weak self] in self?.deleteEntry(entry.id) }
+            }
+        }
+        if !entries.isEmpty || history.hasLoadError {
+            sub.addItem(.separator())
+            let confirm = sub.group("Очистить историю…","trash")
+            confirm.line("Удалить все фразы с Mac","trash",hint:"Отменить это действие нельзя") { [weak self] in self?.clearHistory() }
+        }
     }
 }

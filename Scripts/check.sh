@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p .build/modules
-swiftc -D TESTING -swift-version 5 -target arm64-apple-macosx14.0 -module-cache-path "$PWD/.build/modules" -warnings-as-errors Sources/*.swift Tests/Checks.swift -o .build/Checks
+swiftc -D TESTING -swift-version 5 -target arm64-apple-macosx14.0 -module-cache-path "$PWD/.build/modules" -warnings-as-errors Sources/*.swift Tests/*.swift -o .build/Checks
 if [[ "${1:-}" = --speech ]]; then
     tmp=$(mktemp -d)
     trap 'rm -rf -- "$tmp"' EXIT

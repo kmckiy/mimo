@@ -16,7 +16,8 @@ enum MimoError: Error, Equatable, LocalizedError {
     }
 }
 
-/// A new buffer and converter for every take. Text and audio never go to disk.
+#if TESTING
+/// Converts file-based test fixtures to the same format as the hardware queue.
 final class CaptureBuffer: @unchecked Sendable {
     private let lock = NSLock()
     private let converter: AVAudioConverter
@@ -63,36 +64,7 @@ final class CaptureBuffer: @unchecked Sendable {
     }
 }
 
-final class Microphone {
-    private var engine: AVAudioEngine?
-    private var buffer: CaptureBuffer?
-    var state: (count:Int, level:Float, error:Bool) { buffer?.snapshot() ?? (0,0,false) }
-    var running: Bool { engine?.isRunning == true }
-    func start() throws {
-        guard engine == nil else { return }
-        let e = AVAudioEngine()
-        let input = e.inputNode
-        let format = input.outputFormat(forBus:0)
-        let buffer = try CaptureBuffer(format)
-        input.installTap(onBus:0, bufferSize:1024, format:format) { chunk, _ in buffer.append(chunk) }
-        e.prepare()
-        do { try e.start() }
-        catch { input.removeTap(onBus:0); throw MimoError.changedInput }
-        self.buffer = buffer
-        engine = e
-    }
-    @discardableResult
-    func stop() -> [Float] {
-        guard let engine else { return [] }
-        engine.inputNode.removeTap(onBus:0)
-        engine.stop()
-        self.engine = nil
-        let samples = buffer?.finish() ?? []
-        self.buffer = nil
-        return samples
-    }
-    deinit { stop() }
-}
+#endif
 
 /// Each transcription gets one short-lived signed child process. No shell, paths
 /// from the app bundle only. Cancellation drops the result even if the child exits late.

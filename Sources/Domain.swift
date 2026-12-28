@@ -72,47 +72,61 @@ enum PressMode: String, CaseIterable {
     }
 }
 
-/// Pure gesture recognizer. Debounces repeats and suppresses other shortcuts
-/// made with a standalone modifier, including a chord during a latched take.
+/// A clean press always acts immediately. Only its release distinguishes a
+/// short tap from a hold. After stopping or cancelling, swallow the matching up.
 struct Gesture {
     enum Action: Equatable { case start, stop, cancel }
-    private(set) var latched = false
-    private var downAt: Double?
-    private var started = false
-    private var ignored = false
-    private(set) var mode: PressMode
+    private enum State {
+        case idle, pressed(Double), latched, swallowRelease
+    }
+    private var state: State = .idle
+    let mode: PressMode
     let holdThreshold = 0.4
     init(_ mode: PressMode) { self.mode = mode }
-    var down: Bool { downAt != nil }
-
-    mutating func press(_ time: Double, waitForChord: Bool) -> Action? {
-        guard !down else { return nil }
-        downAt = time
-        if waitForChord { return nil }
-        return arm()
+    var latched: Bool {
+        if case .latched = state { return true }
+        return false
     }
-    mutating func arm() -> Action? {
-        guard down, !started, !ignored, !latched else { return nil }
-        started = true
-        return .start
+    var down: Bool {
+        switch state {
+        case .pressed, .swallowRelease: return true
+        case .idle, .latched: return false
+        }
+    }
+
+    mutating func press(_ time: Double) -> Action? {
+        switch state {
+        case .idle:
+            state = .pressed(time)
+            return .start
+        case .latched:
+            state = .swallowRelease
+            return .stop
+        case .pressed, .swallowRelease:
+            return nil
+        }
     }
     mutating func chord() -> Action? {
-        guard down, !ignored else { return nil }
-        ignored = true
-        return started ? .cancel : nil
+        guard case .pressed = state else { return nil }
+        state = .swallowRelease
+        return .cancel
     }
     mutating func release(_ time: Double) -> Action? {
-        guard let t = downAt else { return nil }
-        defer { downAt = nil; started = false; ignored = false }
-        if ignored { return nil }
-        if latched { latched = false; return .stop }
-        if mode == .hold || (mode == .hybrid && time - t >= holdThreshold) {
-            return started ? .stop : nil
+        switch state {
+        case .pressed(let start):
+            if mode == .hold || (mode == .hybrid && time >= start + holdThreshold) {
+                state = .idle
+                return .stop
+            }
+            state = .latched
+        case .swallowRelease:
+            state = .idle
+        case .idle, .latched:
+            break
         }
-        latched = true
-        return started ? nil : .start
+        return nil
     }
-    mutating func reset() { self = Gesture(mode) }
+    mutating func reset() { state = .idle }
 }
 
 struct PCM {
