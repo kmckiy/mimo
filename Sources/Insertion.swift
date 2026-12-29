@@ -62,7 +62,18 @@ final class PasteTransaction {
 }
 
 enum Insertion {
-    enum Outcome: String { case inserted, pasteRequested, copied, needsAccess, focusChanged, protected, clipboardBusy, failed }
+    enum Outcome: String {
+        case inserted, pasteRequested, copied, needsAccess, focusChanged, protected, clipboardBusy, failed
+
+        var diagnosticCode: String {
+            switch self {
+            case .failed, .clipboardBusy: return "paste_failed"
+            case .focusChanged, .protected, .needsAccess: return "paste_blocked"
+            // Posting ⌘V does not prove that the target accepted the paste.
+            case .inserted, .pasteRequested, .copied: return rawValue
+            }
+        }
+    }
 
     // Only keep identity, never request the value, selection or title.
     struct Target {

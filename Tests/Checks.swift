@@ -38,7 +38,7 @@ struct Checks {
         check(PCM.voiced([1]+Array(repeating:0,count:4800)) == nil,"isolated transient")
         let voice = Array(repeating:Float(0.03),count:16000)
         let signal = [Float](repeating:0,count:6400)+voice+[Float](repeating:0,count:6400)
-        check(PCM.voiced(signal)?.count == 24800,"speech padding")
+        check(PCM.voiced(signal)?.count == 27200,"preserve the start and cap only the trailing silence")
     }
     static func insertionChecks() {
         let board = NSPasteboard.withUniqueName()
@@ -85,6 +85,9 @@ struct Checks {
         try HistoryChecks.run(check)
         try DownsampleChecks.run(check)
         try CaptureChecks.run(check)
+        try ShortAudioChecks.run(check)
+        RecoveryAgreementChecks.run(check)
+        try RecognitionChecks.run(check)
         for route in [MicRoute.builtIn, .system, .device("fixture:USB-1")] {
             check(MicRoute(rawValue:route.rawValue) == route,"microphone selection round-trip")
         }

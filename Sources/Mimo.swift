@@ -284,8 +284,11 @@ final class AppController: NSObject, NSApplicationDelegate {
                 guard let phrase else { return }
                 let result = Result<String,Error> {
                     let recording = try captured.get()
-                    guard !recording.isEmpty else { throw MimoError.cancelled }
-                    let samples = try recording.modelSamples()
+                    // A release before the first input block is not an explicit
+                    // cancellation. Let preparation report empty_capture.
+                    let samples: [Float]
+                    do { samples = try recording.modelSamples() }
+                    catch { throw MimoError.changedInput }
                     return try phrase.request.run(samples:samples,model:selected,language:code,textRules:rules)
                 }
                 DispatchQueue.main.async { [weak self,weak phrase] in
@@ -338,8 +341,9 @@ final class AppController: NSObject, NSApplicationDelegate {
         case let .failure(error) where error as? MimoError == .cancelled:
             if phrases.isEmpty { idle() }
         case let .failure(error):
-            events.notice("recognition failed")
-            report(error.localizedDescription,symbol:"exclamationmark.circle",label:"Ошибка")
+            let reason = (error as? MimoError) ?? .engine
+            events.notice("recognition=\(reason.rawValue,privacy:.public)")
+            report(reason.localizedDescription,symbol:"exclamationmark.circle",label:reason.retryableInput ? "Повторите" : "Ошибка")
         }
         if !phrases.isEmpty { flush() }
     }
@@ -359,8 +363,8 @@ final class AppController: NSObject, NSApplicationDelegate {
         cancelTake()
     }
     private func display(_ result:Insertion.Outcome) {
-        let code = result.rawValue
-        events.notice("delivery=\(code,privacy:.public)")
+        let code = result.diagnosticCode
+        events.notice("delivery=\(code,privacy:.public) reason=\(result.rawValue,privacy:.public)")
         switch result {
         case .inserted: report("Текст вставлен",symbol:"checkmark")
         case .pasteRequested: report("Команда вставки отправлена",symbol:"checkmark")

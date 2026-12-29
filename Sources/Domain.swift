@@ -132,21 +132,21 @@ struct Gesture {
 struct PCM {
     static let rate = 16000
     static let maxSeconds = 600
-    /// Retain the leading and trailing speech context, but reject silence and very short clicks.
+    /// On longer takes a quiet word before a pause can be the negation.
+    /// Use the level threshold to reject silence and limit *trailing* silence only.
     static func voiced(_ samples: [Float]) -> [Float]? {
         let n = 320
-        var first: Int?
         var last = 0, active = 0
         for start in stride(from: 0, to: samples.count, by: n) {
             let end = min(start + n, samples.count)
             var energy: Float = 0
             for i in start..<end { energy += samples[i] * samples[i] }
             if energy > Float(end-start) * 0.00000225 {
-                if first == nil { first = start }
                 last = end; active += 1
             }
         }
-        guard let first, active >= 4 else { return nil }
-        return Array(samples[max(first-4000,0)..<min(last+4800, samples.count)])
+        guard active >= 4 else { return nil }
+        guard last + 4800 < samples.count else { return samples }
+        return Array(samples.prefix(last + 4800))
     }
 }
