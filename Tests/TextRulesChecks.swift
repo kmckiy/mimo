@@ -56,6 +56,7 @@ enum TextRulesChecks {
     static func speech(_ check:(Bool,String)->Void, root:URL, directory:URL) throws {
         let fixtures = [("question",["Telegram?"]),("indirect",["Telegram"]),("appnames",["Telegram","YouTube","ChatGPT"]),("pair",["dashboard","?"]),("question-en",["YouTube?"])]
         let rules = DictationText()
+        let directories = try Checks.installedModels(root)
         for model in SpeechModel.allCases {
             for (file,expected) in fixtures {
                 let audio = try AVAudioFile(forReading: directory.appendingPathComponent(file+".aiff"))
@@ -78,7 +79,7 @@ enum TextRulesChecks {
                     samples = captured.finish()
                 }
                 let language = model == .tiny ? (file == "question-en" ? "en" : "ru") : "auto"
-                let result = try Recognition(contents:root).run(samples:samples,model:model,language:language,textRules:rules)
+                let result = try Recognition(contents:root,models:directories).run(samples:samples,model:model,language:language,textRules:rules)
                 print("SYNTHETIC",model.name,file,result)
                 check(expected.allSatisfy{result.contains($0)} && (file != "indirect" || !result.contains("?")),model.name+" "+file)
             }

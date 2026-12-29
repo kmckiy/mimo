@@ -9,6 +9,19 @@ struct Checks {
         count += 1
         print("PASS",what)
     }
+    static func installedModels(_ root:URL) throws -> [SpeechModel:URL] {
+        let catalog = try ModelCatalog.packaged(in:root)
+        let bundled = root.appendingPathComponent("Resources/Models",isDirectory:true)
+        let fallback = URL(fileURLWithPath:FileManager.default.currentDirectoryPath,isDirectory:true).appendingPathComponent(".build/models",isDirectory:true)
+        let external = ProcessInfo.processInfo.environment["MIMO_TEST_MODELS"].map { URL(fileURLWithPath:$0,isDirectory:true) }
+        let base = external ?? (FileManager.default.fileExists(atPath:bundled.path) ? bundled:fallback)
+        return try Dictionary(uniqueKeysWithValues:SpeechModel.allCases.map { model -> (SpeechModel,URL) in
+            let path = base.appendingPathComponent(model.rawValue,isDirectory:true).resolvingSymlinksInPath()
+            try ModelFiles.verify(path,assets:catalog[model])
+            return (model,path)
+        })
+    }
+
     static func runGestureTests() {
         var g = Gesture(.hybrid)
         check(g.press(0) == .start && g.down,"down immediately starts a take")
@@ -88,6 +101,7 @@ struct Checks {
         try ShortAudioChecks.run(check)
         RecoveryAgreementChecks.run(check)
         try RecognitionChecks.run(check)
+        try ModelChecks.run(check)
         for route in [MicRoute.builtIn, .system, .device("fixture:USB-1")] {
             check(MicRoute(rawValue:route.rawValue) == route,"microphone selection round-trip")
         }
@@ -213,12 +227,21 @@ struct Checks {
             let saved = menu.items.compactMap{$0.submenu}.first(where:{ $0.title == "Словарь" })?.items.compactMap{$0.submenu}.first
             check(saved?.items.first?.title == "PocketCloud","word appears in menu")
             check(menu.items.count > 6 && menu.items.filter { $0.submenu != nil }.count == 7, "menu contents")
+            check(menu.items.contains(where:{ $0.title == "Настроить mimo…" }) &&
+                  !menu.items.contains(where:{ $0.title == "Начать диктовку" }),"guide replaces recording action without a model")
             check(menu.items.compactMap{$0.submenu}.first(where:{ $0.title.hasPrefix("Модель") })?.items.count == 3, "three model choices")
+        }
+        if CommandLine.arguments.contains("--guide") {
+            _ = NSApplication.shared
+            NSApp.setActivationPolicy(.accessory)
+            NSApp.finishLaunching()
+            try SetupChecks.run(check)
         }
         if CommandLine.arguments.count == 4 && CommandLine.arguments[1] == "--mixed" {
             try TextRulesChecks.speech(check,root: URL(fileURLWithPath:CommandLine.arguments[2]).appendingPathComponent("Contents"), directory:URL(fileURLWithPath:CommandLine.arguments[3]))
         } else if CommandLine.arguments.count == 4 {
             let root = URL(fileURLWithPath:CommandLine.arguments[1]).appendingPathComponent("Contents")
+            let directories = try installedModels(root)
             for model in SpeechModel.allCases {
                 for (idx,code) in ["ru","en"].enumerated() {
                     let file = try AVAudioFile(forReading: URL(fileURLWithPath:CommandLine.arguments[2+idx]))
@@ -230,7 +253,7 @@ struct Checks {
                         if buf.frameLength == 0 { break }
                         capture.append(buf)
                     }
-                    let text = try Recognition(contents:root).run(samples:capture.finish(),model:model,language:model == .tiny ? code:"auto")
+                    let text = try Recognition(contents:root,models:directories).run(samples:capture.finish(),model:model,language:model == .tiny ? code:"auto")
                     print(model.name,code,text)
                     let words = code == "ru" ? ["проект","завтра","утром"] : ["project","tomorrow","morning"]
                     check(words.filter { text.lowercased().contains($0) }.count >= 2,"\(model.name) \(code) offline")

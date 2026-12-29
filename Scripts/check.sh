@@ -5,6 +5,7 @@ out="$PWD/.build"
 target=arm64-apple-macosx14.0
 export CLANG_MODULE_CACHE_PATH="$out/modules/checks"
 mkdir -p "$CLANG_MODULE_CACHE_PATH"
+python3 Scripts/models.py --write-catalog "$out/ModelCatalog.json"
 stage=$(mktemp -d "$out/checks.XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 clang -std=c11 -O2 -target "$target" -c Sources/HALCore.c -o "$stage/HALCore.o"

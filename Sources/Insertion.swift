@@ -92,8 +92,17 @@ enum Insertion {
     static func offerPermission() {
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
         _ = AXIsProcessTrustedWithOptions(options as CFDictionary)
-        if let url = URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-            NSWorkspace.shared.open(url)
+        showPrivacy(.insertion)
+    }
+    enum PrivacyPane:String {
+        case microphone = "Privacy_Microphone"
+        case insertion = "Privacy_Accessibility"
+    }
+
+    static func showPrivacy(_ pane:PrivacyPane) {
+        for target in ["com.apple.settings.PrivacySecurity.extension","com.apple.preference.security"] {
+            if let url = URL(string:"x-apple.systempreferences:"+target+"?"+pane.rawValue),
+               NSWorkspace.shared.open(url) { return }
         }
     }
 

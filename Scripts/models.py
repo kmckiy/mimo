@@ -66,7 +66,7 @@ def manifest():
     name = "ggml-large-v3-turbo-q5_0.bin"
     yield Asset(
         Path("whisper", name),
-        "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/" + name,
+        "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/" + name,
         Digest(574041195, "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2"),
     )
     entries = json.loads((ROOT / "Engines/Parakeet/files.json").read_text(encoding="utf-8"))
@@ -136,11 +136,32 @@ def ensure(asset: Asset, output: Path, verify_only: bool) -> None:
             time.sleep(2 ** attempt)
 
 
+def write_catalog(path: Path) -> None:
+    """The signed app and the optional full build share a single pinned manifest."""
+    records = []
+    for asset in manifest():
+        record = dict(model=asset.path.parts[0], path=asset.path.relative_to(asset.path.parts[0]).as_posix(),
+                      url=asset.url, size=asset.unpacked.size, sha256=asset.unpacked.sha256)
+        if asset.compressed:
+            record.update(gzipSize=asset.compressed.size, gzipSHA256=asset.compressed.sha256)
+        records.append(record)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(records, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("output_models_dir", type=Path)
+    parser.add_argument("output_models_dir", type=Path, nargs="?")
+    parser.add_argument("--write-catalog", type=Path, metavar="PATH", help="Export the manifest without downloading models")
     parser.add_argument("--verify-only", action="store_true", help="Never download or write files")
     args = parser.parse_args()
+    if args.write_catalog:
+        if args.output_models_dir or args.verify_only:
+            parser.error("--write-catalog accepts only a destination file")
+        write_catalog(args.write_catalog)
+        return 0
+    if not args.output_models_dir:
+        parser.error("output_models_dir is required")
     output = args.output_models_dir.expanduser().resolve()
     try:
         assets = list(manifest())

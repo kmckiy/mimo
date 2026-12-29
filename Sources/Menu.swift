@@ -77,20 +77,28 @@ extension AppController: NSMenuDelegate {
         header.view = MenuBlock(caption:caption)
         menu.addItem(header)
         menu.addItem(.separator())
-        if ready {
+        let usable = library.isLocal(model)
+        if ready && (setupIncomplete || !usable) {
+            menu.line(usable ? "Завершить настройку…" : "Настроить mimo…","sparkles",
+                      enabled:!library.scanning,
+                      hint:library.scanning ? "Проверка моделей" : "Модель, разрешения и пробная диктовка") {
+                [weak self] in self?.showSetup()
+            }
+        }
+        if ready && usable {
             if audio == .authorized {
                 menu.line("Начать диктовку","mic",hint:mode.name) { [weak self] in self?.start() }
             } else {
                 menu.line(audio == .notDetermined ? "Разрешить микрофон…" : "Доступ к микрофону…","mic.badge.plus",
                           hint:"Для записи по горячей клавише") { [weak self] in self?.allowMicrophone() }
             }
-        } else {
+        } else if !ready {
             if phase == .recording {
                 menu.line("Завершить диктовку","stop.circle.fill") { [weak self] in self?.finish() }
             }
             menu.line(phase == .recording ? "Отменить запись" : "Отменить распознавание","xmark.circle") { [weak self] in self?.abort() }
         }
-        if ready && automatic && !Insertion.canPaste {
+        if ready && usable && automatic && !Insertion.canPaste {
             menu.line("Настроить автовставку…","cursorarrow.click",hint:Insertion.permitted ? "Доступ к отдельным приложениям" : "Разрешите управление в macOS") { Insertion.offerPermission() }
         }
         if last != nil {
@@ -101,14 +109,9 @@ extension AppController: NSMenuDelegate {
         addDictionary(to:menu,ready:ready)
         menu.addItem(.separator())
         addInputs(to:menu,ready:ready)
-        let models = menu.group("Модель · " + model.name,"waveform",enabled:ready)
-        for option in SpeechModel.allCases {
-            models.line(option.name,selected:option == model,hint:option.summary) { [weak self] in
-                self?.setModel(option)
-            }
-        }
+        addModels(to:menu, ready:ready)
         let selected = language
-        let languages = menu.group("Язык · " + (selected == "auto" ? "Авто" : SpeechModel.languageName(selected)),"globe",enabled:ready)
+        let languages = menu.group("Язык · " + (selected == "auto" ? "Авто" : SpeechModel.languageName(selected)),"globe",enabled:ready && usable)
         let addLanguage: (NSMenu,String)->Void = { [weak self] m, code in
             m.line(SpeechModel.languageName(code),selected:code == selected) { [weak self] in self?.setLanguage(code) }
         }
@@ -148,8 +151,7 @@ extension AppController: NSMenuDelegate {
         prefs.line("Вставлять автоматически",selected:automatic,enabled:ready,
                    hint:automatic && !Insertion.permitted ? "Без разрешения фраза копируется" : nil) { [weak self] in
             guard let self else { return }
-            self.automatic.toggle()
-            UserDefaults.standard.set(self.automatic,forKey:"autoPaste")
+            self.setAutomatic(!self.automatic)
             if self.automatic && !Insertion.permitted { Insertion.offerPermission() }
         }
         prefs.line("Доступ к приложениям…","cursorarrow.click",enabled:ready,
@@ -166,14 +168,59 @@ extension AppController: NSMenuDelegate {
         }
         prefs.addItem(.separator())
         prefs.line("Забыть последнюю фразу","eraser",enabled:last != nil,hint:"Только в памяти, не в истории") { [weak self] in self?.forget() }
-        prefs.line("Только на этом Mac","lock",enabled:false,hint:"Без сети и сохранения аудио") {}
+        prefs.line("Распознавание на Mac","lock",enabled:false,hint:"Сеть нужна только для загрузки моделей") {}
         let v = Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "dev"
         prefs.line("mimo  \(v)","info.circle",enabled:false) {}
+        if !setupIncomplete && usable {
+            menu.line("Как пользоваться mimo…","questionmark.circle",enabled:ready) {
+                [weak self] in self?.showSetup(restart:true)
+            }
+        }
         menu.line("Завершить mimo","power") { NSApp.terminate(nil) }
     }
 }
 
 extension AppController {
+    private func addModels(to menu:NSMenu, ready:Bool) {
+        let local = library.isLocal(model)
+        if let job = library.transfer {
+            let percent = Int(job.fraction*100)
+            let step = job.isImport ? "Импорт" : "Загрузка"
+            menu.line(step + " · " + job.model.name + " · " + String(percent) + " %","arrow.down.circle",
+                      enabled:ready, hint:"Открыть ход установки") { [weak self] in
+                self?.showSetup(preferred:job.model,manage:local)
+            }
+            menu.line("Отменить загрузку","xmark.circle",enabled:!job.stopping) { [weak self] in self?.library.cancel() }
+        }
+        let models = menu.group(local ? "Модель · " + model.name : "Модель · Выбрать…","waveform",enabled:ready)
+        for option in [SpeechModel.tiny,.parakeet,.whisper] {
+            let installed = library.isLocal(option)
+            let prefix = library.damaged.contains(option) ? "Обновить файлы" : "Скачать"
+            let detail = installed ? option.summary : prefix + " · " + library.size(option) + " · " + option.summary
+            models.line(option.name,installed ? nil : "arrow.down.circle",selected:installed && option == model,
+                        enabled:!library.busy,hint:detail) { [weak self] in
+                guard let self else { return }
+                if self.library.isLocal(option) { self.setModel(option) }
+                else { self.showSetup(preferred:option,manage:local) }
+            }
+        }
+        if local, model == .tiny, !library.isLocal(.parakeet) {
+            models.addItem(.separator())
+            models.line("Добавить проверку TinyASR…","checkmark.bubble",enabled:!library.busy,
+                        hint:"Скачать Parakeet V3 · " + library.size(.parakeet)) { [weak self] in
+                self?.showSetup(preferred:.parakeet,manage:true,verifier:true)
+            }
+        }
+        let removable = SpeechModel.allCases.filter(library.canRemove)
+        if !removable.isEmpty {
+            models.addItem(.separator())
+            let deletion = models.group("Удалить с Mac…","trash",enabled:!library.busy)
+            for item in removable {
+                deletion.line(item.name + " · " + library.size(item,onDisk:true)) { [weak self] in self?.removeModel(item) }
+            }
+        }
+    }
+
     private func addInputs(to menu:NSMenu, ready:Bool) {
         let inputs = MicRoute.inputs()
         let current = inputs.first { $0.route == route }

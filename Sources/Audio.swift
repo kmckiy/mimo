@@ -6,10 +6,11 @@ import os
 enum MimoError: String, Error, Equatable, LocalizedError {
     case microphone, changedInput = "capture_error", missing = "model_missing", timeout, cancelled
     case emptyCapture = "empty_capture", lowVolume = "low_volume", speechRejected = "speech_rejected"
+    case noVerifier = "verifier_unavailable"
     case emptyTranscript = "empty_transcript", unconfirmed = "recovery_unconfirmed", engine = "engine_error"
     var retryableInput: Bool {
         switch self {
-        case .emptyCapture, .lowVolume, .speechRejected, .emptyTranscript, .unconfirmed: return true
+        case .emptyCapture, .lowVolume, .speechRejected, .emptyTranscript, .unconfirmed, .noVerifier: return true
         default: return false
         }
     }
@@ -22,7 +23,8 @@ enum MimoError: String, Error, Equatable, LocalizedError {
         case .speechRejected: return "Не удалось отличить речь от шума. Повторите фразу."
         case .emptyTranscript: return "Модель не распознала слова. Повторите фразу."
         case .unconfirmed: return "Не удалось подтвердить фразу. Повторите её."
-        case .missing: return "Файлы модели не найдены"
+        case .noVerifier: return "Повторите фразу. Для перепроверки можно скачать Parakeet."
+        case .missing: return "Модель недоступна. Выберите модель в меню mimo."
         case .timeout: return "Время распознавания истекло"
         case .cancelled: return "Отменено"
         case .engine: return "Не удалось распознать. Смените модель."
@@ -103,13 +105,22 @@ final class Recognition: @unchecked Sendable {
     private var processes = [UUID:Process]()
     private var failure: MimoError?
     private let root: URL
-    init(contents: URL = Bundle.main.bundleURL.appendingPathComponent("Contents")) { root = contents }
+    private let directories:[SpeechModel:URL]
+    init(contents: URL = Bundle.main.bundleURL.appendingPathComponent("Contents"),
+         models: [SpeechModel:URL]? = nil) {
+        root = contents
+        // The production controller always supplies a verified snapshot.
+        // File-based integration tests can also exercise a full offline bundle.
+        directories = models ?? Dictionary(uniqueKeysWithValues:SpeechModel.allCases.map {
+            ($0,contents.appendingPathComponent("Resources/Models/" + $0.rawValue))
+        })
+    }
 
     #if TESTING
     typealias Decoder = (Pass, [Float], SpeechModel, String) throws -> String
     private var substitute: Decoder?
-    convenience init(testDecoder: @escaping Decoder) {
-        self.init()
+    convenience init(modelsForTesting:[SpeechModel:URL]? = nil, testDecoder: @escaping Decoder) {
+        self.init(models:modelsForTesting)
         substitute = testDecoder
     }
     #endif
@@ -148,6 +159,9 @@ final class Recognition: @unchecked Sendable {
         if !primary.isEmpty {
             confirmed = primary
         } else if model == .tiny && prepared.isShort {
+            // Tiny is a complete standalone model. Never fetch a missing verifier
+            // while processing speech, and never deliver an unverified retry.
+            guard directories[.parakeet] != nil else { throw MimoError.noVerifier }
             confirmed = try recover(prepared,language:model.language(language))
         } else {
             throw MimoError.emptyTranscript
@@ -221,8 +235,8 @@ final class Recognition: @unchecked Sendable {
         let p = Process()
         let id = UUID()
         let file = root.appendingPathComponent("Helpers/mimo-" + model.rawValue)
-        let dir = root.appendingPathComponent("Resources/Models/" + model.rawValue)
-        guard FileManager.default.isExecutableFile(atPath:file.path),
+        guard let dir = directories[model],
+              FileManager.default.isExecutableFile(atPath:file.path),
               FileManager.default.fileExists(atPath:dir.path) else { throw MimoError.missing }
         p.executableURL = file
         p.arguments = [dir.path, language]
